@@ -24,6 +24,7 @@ from repopilot.providers.base import (
 from repopilot.providers.mock import MockModelProvider
 from repopilot.tools import create_readonly_tool_registry
 from repopilot.tools.dispatcher import ToolExecutionResult, ToolExecutionStatus
+from repopilot.tools.proposals import create_patch_proposal_registry
 
 MODEL = ModelIdentifier("mock", "offline-test")
 RUN_ID = UUID("2c3b2299-6c61-4f8d-80c0-b10a6a1dc8b9")
@@ -88,6 +89,102 @@ def _tools(*calls: ToolCall) -> ToolCallResponse:
 
 def _text(value: str = "Inspection is complete.") -> TextResponse:
     return TextResponse(MODEL, value, FinishReason.STOP)
+
+
+def _patch_call(call_id: str = "proposal-1") -> ToolCall:
+    return ToolCall(
+        call_id,
+        "propose_patch",
+        {
+            "schema_version": 1,
+            "replacements": [
+                {
+                    "path": "pkg/example.py",
+                    "operation": "replace_text",
+                    "expected_sha256": "a" * 64,
+                    "content": "VALUE = 2\n",
+                }
+            ],
+        },
+    )
+
+
+def test_patch_proposal_is_validated_and_never_dispatched() -> None:
+    provider = MockModelProvider((_tools(_patch_call()),))
+    dispatcher = _Dispatcher()
+    orchestrator = MultiStepAgentOrchestrator(
+        provider=provider,
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,  # type: ignore[arg-type]
+        proposal_registry=create_patch_proposal_registry(),
+    )
+
+    result = asyncio.run(orchestrator.run(_config()))
+
+    assert result.outcome.value == "patch_proposed"
+    assert result.run.status.value == "PARTIAL"
+    assert result.patch_proposal is not None
+    assert result.patch_proposal.replacements[0].content == "VALUE = 2\n"
+    assert dispatcher.calls == []
+    assert provider.request_history[0].tool_count == 5
+
+
+def test_mixed_read_and_patch_batch_is_rejected_before_dispatch() -> None:
+    provider = MockModelProvider((_tools(READ_CALL, _patch_call("proposal-2")),))
+    dispatcher = _Dispatcher(_result())
+    orchestrator = MultiStepAgentOrchestrator(
+        provider=provider,
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,  # type: ignore[arg-type]
+        proposal_registry=create_patch_proposal_registry(),
+    )
+
+    result = asyncio.run(orchestrator.run(_config()))
+
+    assert result.outcome is MultiStepOutcome.INVALID_TOOL_CALL
+    assert result.patch_proposal is None
+    assert dispatcher.calls == []
+
+
+def test_multiple_patch_proposals_in_one_response_fail_closed() -> None:
+    provider = MockModelProvider((_tools(_patch_call(), _patch_call("proposal-2")),))
+    dispatcher = _Dispatcher()
+    orchestrator = MultiStepAgentOrchestrator(
+        provider=provider,
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,  # type: ignore[arg-type]
+        proposal_registry=create_patch_proposal_registry(),
+    )
+
+    result = asyncio.run(orchestrator.run(_config()))
+
+    assert result.outcome is MultiStepOutcome.INVALID_TOOL_CALL
+    assert result.patch_proposal is None
+    assert dispatcher.calls == []
+
+
+def test_oversized_tool_response_is_rejected_before_dispatch() -> None:
+    proposal = _patch_call()
+    arguments = dict(proposal.arguments)
+    replacements = list(arguments["replacements"])
+    replacements[0] = {**replacements[0], "content": "x" * 33_000}
+    arguments["replacements"] = replacements
+    oversized = ToolCall(proposal.id, proposal.name, arguments)
+    provider = MockModelProvider((_tools(oversized),))
+    dispatcher = _Dispatcher()
+    orchestrator = MultiStepAgentOrchestrator(
+        provider=provider,
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,  # type: ignore[arg-type]
+        proposal_registry=create_patch_proposal_registry(),
+    )
+
+    result = asyncio.run(orchestrator.run(_config()))
+
+    assert result.outcome is MultiStepOutcome.LIMIT_EXCEEDED
+    assert result.error_code.value == "response_limit"
+    assert result.patch_proposal is None
+    assert dispatcher.calls == []
 
 
 def test_two_decisions_feed_back_actual_correlated_tool_result() -> None:

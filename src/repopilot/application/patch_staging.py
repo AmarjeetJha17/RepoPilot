@@ -99,6 +99,16 @@ class PatchStager:
         """Check that this stager belongs to the exact manager-owned handle objects."""
         return self._manager is manager and self._handle is handle
 
+    def is_bound_to_run(
+        self, manager: WorkspaceManager, handle: WorkspaceHandle, run_id: str
+    ) -> bool:
+        """Check manager, handle, and originating authorization run identity."""
+        return (
+            self.is_bound_to(manager, handle)
+            and self._authorization.run_id == run_id
+            and self._authorization.workspace_identity == workspace_identity_for_handle(handle)
+        )
+
     def validate_proposal(self, proposal: PatchProposal) -> PatchValidationResult:
         """Check shape, trusted limits, baseline eligibility, and UTF-8 without writing."""
         try:

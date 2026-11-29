@@ -35,6 +35,8 @@ from repopilot.providers.base import (
     TokenUsage,
     ToolCallResponse,
 )
+from repopilot.tools import create_readonly_tool_registry
+from repopilot.tools.proposals import create_patch_proposal_registry
 
 _PROVIDER_ID = "openai"
 
@@ -204,9 +206,7 @@ class StoredReadSession:
         self._active = False
         previous = self._previous
         self._token = self._previous = None
-        tools = [t for t in _translate_tools(request.tools) if t["name"] == "repo_read_text"]
-        if len(tools) != 1:
-            raise ContinuationUnsupportedError()
+        tools = _stored_session_tools(request.tools)
         if previous is not None:
             self._bytes += sum(len(str(item["output"]).encode()) for item in items)
         self._requests += 1
@@ -227,8 +227,13 @@ class StoredReadSession:
             raise ProviderIncompleteError(_normalize_usage(response.usage))
         if len(response.model_dump_json(warnings=False).encode()) > 32768:
             raise ContinuationUnsupportedError()
-        result = _normalize_response(response, {"repo_read_text"}, stored=True)
+        result = _normalize_response(response, {str(tool["name"]) for tool in tools}, stored=True)
         if isinstance(result, ToolCallResponse):
+            if any(call.name == "propose_patch" for call in result.tool_calls):
+                if len(result.tool_calls) != 1:
+                    raise ContinuationUnsupportedError()
+                self._responses.add(response.id)
+                return result
             self._expected = tuple(c.id for c in result.tool_calls)
             self._approved_calls = all(
                 c.arguments.get("path") == self._path for c in result.tool_calls
@@ -410,6 +415,18 @@ def _translate_tools(tools: tuple[Mapping[str, object], ...]) -> list[dict[str, 
             raise ProviderPermanentError() from error
         translated.append(function_tool)
     return translated
+
+
+def _stored_session_tools(
+    tools: tuple[Mapping[str, object], ...],
+) -> list[dict[str, object]]:
+    """Expose only the trusted exact read and proposal schemas in a disclosure session."""
+    translated = _translate_tools(tools)
+    readonly = _translate_tools(tuple(create_readonly_tool_registry().export_schemas()))
+    proposal = _translate_tools(tuple(create_patch_proposal_registry().export_schemas()))
+    if translated not in (readonly, readonly + proposal):
+        raise ContinuationUnsupportedError()
+    return [tool for tool in translated if tool["name"] in {"repo_read_text", "propose_patch"}]
 
 
 def _normalize_response(

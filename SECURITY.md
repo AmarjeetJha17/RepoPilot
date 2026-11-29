@@ -139,6 +139,30 @@ repository writes, dispatch model-callable tools, execute replacement content, o
 adversarial race immunity. Diff output uses relative paths, escapes control characters, and reports
 truncation explicitly.
 
+### Phase 5.3 model-generated proposals
+
+`propose_patch` is a schema-only proposal boundary. It accepts one versioned existing-file
+replacement and cannot choose capabilities, limits, workspace roots, or a staging location. The
+complete model call batch is checked before dispatch; mixed read/proposal batches and duplicate
+proposals fail closed. The application compares the proposal hash with the manager's eligible
+baseline and requires dispatcher/stager identity to match the active run, manager, and exact
+workspace handle. Proposal-only is the default. Staging requires trusted application configuration
+and then uses `PatchStager.stage()` for fresh `STAGED_FILE_MODIFICATION` authorization, hash checks,
+and filesystem preflight. No model text or repository content can grant that capability.
+
+The model proposal boundary permits exactly one file; existing-file-only restrictions, path and
+link checks, sensitive/excluded path checks, strict UTF-8 and NUL checks, and configured byte/line
+limits remain enforced by the existing validator/stager. A staged result is not transactional proof
+for the general multi-file stager; this phase does not retry or roll back ambiguous failures. The
+diff is generated from retained baseline and staged bytes, is bounded and explicitly labeled
+untrusted, and reports truncation. Logs and events do not include proposal content or diff text.
+The stored OpenAI continuation accepts only the exact trusted read-only schemas plus the proposal
+schema, sends only `repo_read_text` and `propose_patch`, and terminates when a proposal is returned;
+it does not feed staged source, diffs, or failure diagnostics back to the provider. Disclosure
+still requires the Phase 5.2 trusted grant. There is no live source application, Docker execution,
+automated repair loop, or independent verification claim. Linux descriptor-relative protections
+apply only on supported Linux workspaces; Windows does not verify those filesystem guarantees.
+
 ## 5. Sandbox baseline
 A **reference Docker runner** must:
 - Use disposable workspace mounted only where required; avoid exposing developer repository, host home and daemon socket.
