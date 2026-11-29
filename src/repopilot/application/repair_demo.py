@@ -36,7 +36,12 @@ _TEST = "tests/test_add.py"
 _BEFORE = "def add(a: int, b: int) -> int:\n    return 0\n"
 _WRONG = "def add(a: int, b: int) -> int:\n    return a - b\n"
 _FIXED = "def add(a: int, b: int) -> int:\n    return a + b\n"
-_TEST_SOURCE = "from src.add import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+_TEST_SOURCE = (
+    "import runpy\n"
+    "add = runpy.run_path('/workspace/src/add.py')['add']\n\n"
+    "def test_add():\n"
+    "    assert add(2, 3) == 5\n"
+)
 _IMAGE = "example.invalid/repopilot@sha256:" + "c" * 64
 
 
@@ -115,6 +120,7 @@ async def run_repair_loop_demo(
     tamper_candidate_during_verification: bool = False,
     cancellation: asyncio.Event | None = None,
     trusted_test_paths: tuple[str, ...] = (_TEST,),
+    repair_candidate_content: str = _FIXED,
 ) -> RepairDemoReport:
     before_digest = _digest(_BEFORE.encode())
     after_digest = before_digest
@@ -231,7 +237,7 @@ async def run_repair_loop_demo(
                                                 "path": _PATH,
                                                 "operation": "replace_text",
                                                 "expected_sha256": repair_hash,
-                                                "content": _FIXED,
+                                                "content": repair_candidate_content,
                                             }
                                         ],
                                     },

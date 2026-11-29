@@ -659,6 +659,9 @@ class RepairLoopOrchestrator:
 
         current_proposal = proposal
         while True:
+            # Each candidate gets a fresh verification result; a prior failure must not
+            # turn a later, evidence-backed command failure into an infrastructure error.
+            reason = None
             if cancellation is not None and cancellation.is_set():
                 reason, outcome, final_state = (
                     "cancelled",
