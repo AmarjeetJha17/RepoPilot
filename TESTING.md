@@ -204,6 +204,14 @@ A milestone is releasable only when:
 
 See [PRD.md](PRD.md), [SECURITY.md](SECURITY.md), and [DATABASE.md](DATABASE.md).
 
+## Phase 5.2 stored-response tests
+
+Phase 5.2 uses injected SDK clients in the normal suite. Linux integration tests run the
+synthetic probe over the real workspace and dispatcher, including sensitive-path denial.
+The manual paid probe requires a model snapshot, credentials and explicit consent as
+described in the README. CI does not invoke it. Provider authentication, model availability
+and server retention behavior require separate live verification.
+
 ## Phase 5.1 verification evidence
 
 Portable tests mock Docker diagnostics, reject unsupported daemon/image state,

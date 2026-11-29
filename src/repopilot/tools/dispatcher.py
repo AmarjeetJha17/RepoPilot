@@ -134,12 +134,18 @@ class ReadOnlyToolDispatcher:
         self._registry = registry
         self._policy = policy_engine
         self._authorization = authorization
+        self._disclosure_binding = object()
         self._manager = manager
         self._handle = handle
         self._intelligence = intelligence
         self._limits = limits or ToolDispatchLimits()
         self._monotonic = monotonic
         self._allowlist = {item.name: item for item in readonly_tool_definitions()}
+
+    @property
+    def disclosure_binding(self) -> object:
+        """Process-local identity for this dispatcher's authorized staging workspace."""
+        return self._disclosure_binding
 
     @property
     def run_id(self) -> str:

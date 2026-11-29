@@ -203,7 +203,7 @@ cleanup behavior, not the behavior of a real Docker daemon or kernel isolation.
 - `ToolRegistry` performs name and argument-schema validation only. Authorization remains with `PolicyEngine`, human approval remains separate, and this registry does not dispatch or execute tools.
 - `AgentOrchestrator` validates each proposed call and evaluates policy for each valid call; `ALLOW` records an authorized proposal only. It does not dispatch tools, create `ToolResult` values, or treat model output as approval. The existing single-decision API remains unchanged.
 - `ReadOnlyToolDispatcher` is a separate trusted application component for exactly four allowlisted read operations. It requires a registry-validated call, exact trusted tool metadata, an active handle owned by the supplied manager, a staging-root and identity match in `AuthorizationContext`, a fresh correlated policy decision, and a second workspace/schema/resource check before calling one fixed handler. The dispatcher is not wired into `AgentOrchestrator`.
-- The existing `AgentOrchestrator` remains limited to one provider request. The separate opt-in `MultiStepAgentOrchestrator` feeds actual dispatcher results only to providers that explicitly advertise both faithful conversation continuation and permission for repository feedback. In this milestone only the offline `MockModelProvider` advertises both. `OpenAIModelProvider` advertises neither; read results are never forwarded to it, and no subsequent request is made. Opaque provider reasoning state is never dropped or simulated.
+- The single-decision orchestrator sends one request. External multi-step disclosure requires the operator-approved stored session described below.
 - Runtime events are bounded in memory and contain typed metadata only; prompts, response bodies, tool arguments, and file contents are excluded. Dropped events are counted in the run result.
 - Cancellation propagates without retry and returns a content-minimized `CANCELLED` run snapshot when the run has started. This loop creates no background tasks, subprocesses, containers, or filesystem changes and makes no cleanup or rollback guarantee for future execution systems.
 - Use explicit tool allowlists, no unrestricted `sh -c` or arbitrary shell command on the host.
@@ -282,9 +282,13 @@ are typed tool-role messages and explicitly label payloads as untrusted reposito
 orchestrator's events omit task text, arguments, and payloads.
 
 Repository feedback requires the trusted `MultiStepConfig.allow_repository_feedback` flag, which
-defaults to false, and is enabled only for the deterministic offline mock provider in this
-milestone. The OpenAI adapter is not continuation-capable and has repository feedback disabled, so
-no tool payload reaches it. No external-provider disclosure switch is implemented. Tool feedback and the
+defaults to false. The OpenAI probe also requires consent to cost and provider retention.
+Its process-local grant binds the exact run, model, dispatcher instance, path and approved
+full-content SHA-256. Before each follow-up the session checks the one-use token, call order,
+actual read envelope, digest, cumulative disclosure bytes and request count. Only full reads
+matching the approved bytes qualify. The operator entry point generates its own synthetic
+repository. Host Python code issuing grants and running the dispatcher is trusted.
+Tool feedback and the
 full accumulated conversation are byte-bounded; when a result payload exceeds its feedback cap, the
 payload is omitted and the result is marked truncated, or the run stops if even safe metadata does
 not fit. Model responses, including text claiming success, do not create verification evidence or
