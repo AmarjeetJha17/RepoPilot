@@ -394,3 +394,22 @@ WorkspaceManager and SandboxRunner over fixed synthetic fixtures. Backend and
 result metadata default to no real-container evidence for fake implementations.
 See [operational workflow](docs/docker-verification.md). Real Docker remains NOT_RUN
 in this Windows session; the smoke harness does not verify a coding-task patch.
+
+## Phase 5.4 controlled verification and repair
+
+`RepairLoopOrchestrator` composes the Phase 5.3 proposal/staging flow with the
+existing `SandboxRunner`. Trusted configuration supplies the fixed test-file
+set and bounded budgets. The model can propose only a single replacement for
+the initially authorized path. Repairs use a new provider request rather than
+continuing the completed proposal session, and `PatchStager.revise()` compares
+the proposed current digest at a descriptor-relative write boundary while
+retaining the original baseline for final diff calculation.
+
+Syntax and pytest checks run sequentially against the same staged snapshot. A
+fake result is never verification evidence. The verified result requires both
+fixed commands to be observed through the concrete Docker backend, with the
+expected image digest, workspace snapshot, successful cleanup and complete
+untruncated output. This is evidence that those checks passed, not proof that an
+arbitrary requested behavior is correct. The offline demonstration uses a
+deterministic result synthesizer; the optional real probe requires an operator
+supplied digest and local rootless Docker readiness.

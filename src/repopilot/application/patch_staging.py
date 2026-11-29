@@ -24,6 +24,7 @@ from repopilot.sandbox.patches import (
 from repopilot.sandbox.read_access import WorkspaceReadAccess
 from repopilot.sandbox.workspace import (
     WorkspaceError,
+    WorkspaceErrorCode,
     WorkspaceHandle,
     WorkspaceManager,
     workspace_identity_for_handle,
@@ -160,6 +161,91 @@ class PatchStager:
                 return PatchStagingResult(status, tuple(applied), reason)
         return PatchStagingResult(PatchStagingStatus.STAGED, tuple(applied))
 
+    def revise(
+        self,
+        proposal: PatchProposal,
+        *,
+        authorized_path: str,
+        baseline_sha256: str,
+        expected_current_sha256: str,
+    ) -> PatchStagingResult:
+        """CAS-replace one previously authorized candidate while retaining its original baseline."""
+        try:
+            normalized = _parse_proposal(proposal)
+            if len(normalized.replacements) != 1:
+                raise PatchError(PatchFailure.INVALID_PROPOSAL)
+            replacement = normalized.replacements[0]
+            if replacement.path != authorized_path:
+                raise PatchError(PatchFailure.PATH_NOT_ELIGIBLE)
+            if replacement.expected_sha256 != expected_current_sha256:
+                raise PatchError(PatchFailure.SOURCE_CHANGED)
+            self._validate_shape(normalized)
+            self._authorize(normalized)
+            self._preflight_revision(
+                normalized,
+                authorized_path=authorized_path,
+                baseline_sha256=baseline_sha256,
+                expected_current_sha256=expected_current_sha256,
+            )
+        except PatchError as error:
+            return PatchStagingResult(PatchStagingStatus.FAILED, reason=error.reason)
+
+        content = replacement.content.encode("utf-8", errors="strict")
+        try:
+            after = self._writer.replace_bytes(
+                replacement.path,
+                expected_sha256=expected_current_sha256,
+                content=content,
+                max_original_bytes=self._limits.max_file_bytes,
+                max_replacement_bytes=self._limits.max_file_bytes,
+            )
+        except WorkspaceWriteError as error:
+            status = (
+                PatchStagingStatus.PARTIAL
+                if error.replacement_applied
+                else PatchStagingStatus.FAILED
+            )
+            reason = (
+                PatchFailure.PARTIAL if error.replacement_applied else _workspace_failure(error)
+            )
+            applied = (
+                (
+                    FileChangeSummary(
+                        authorized_path,
+                        expected_current_sha256,
+                        hashlib.sha256(content).hexdigest(),
+                    ),
+                )
+                if error.replacement_applied
+                else ()
+            )
+            return PatchStagingResult(status, applied, reason)
+        except WorkspaceError as error:
+            return PatchStagingResult(
+                PatchStagingStatus.FAILED,
+                reason=_workspace_failure(error),
+            )
+
+        summary = FileChangeSummary(authorized_path, expected_current_sha256, after)
+        try:
+            current = self._reader.read_bytes(
+                authorized_path, max_bytes=self._limits.max_file_bytes
+            )
+            integrity = self.compare_to_baseline()
+            if (
+                current.truncated
+                or hashlib.sha256(current.content).hexdigest() != after
+                or set(integrity.changed_paths) - {authorized_path}
+                or integrity.added_paths
+                or integrity.deleted_paths
+            ):
+                return PatchStagingResult(
+                    PatchStagingStatus.PARTIAL, (summary,), PatchFailure.PARTIAL
+                )
+        except (PatchError, WorkspaceError):
+            return PatchStagingResult(PatchStagingStatus.PARTIAL, (summary,), PatchFailure.PARTIAL)
+        return PatchStagingResult(PatchStagingStatus.STAGED, (summary,))
+
     def compare_to_baseline(self) -> PatchComparisonResult:
         """Compare current staged files to the manager-retained initial snapshot."""
         manifest = {item.path: item for item in self._handle.baseline.files}
@@ -248,6 +334,47 @@ class PatchStager:
             ):
                 raise PatchError(PatchFailure.LIMIT_EXCEEDED)
 
+    def _preflight_revision(
+        self,
+        proposal: PatchProposal,
+        *,
+        authorized_path: str,
+        baseline_sha256: str,
+        expected_current_sha256: str,
+    ) -> None:
+        """Validate current candidate state without changing ordinary baseline preflight."""
+        self._validate_shape(proposal)
+        baseline = next(
+            (item for item in self._handle.baseline.files if item.path == authorized_path), None
+        )
+        if baseline is None or baseline.sha256 != baseline_sha256:
+            raise PatchError(PatchFailure.SOURCE_CHANGED)
+        integrity = self.compare_to_baseline()
+        if (
+            set(integrity.changed_paths) - {authorized_path}
+            or integrity.added_paths
+            or integrity.deleted_paths
+        ):
+            raise PatchError(PatchFailure.WORKSPACE_MISMATCH)
+        replacement = proposal.replacements[0]
+        try:
+            before = self._reader.read_bytes(authorized_path, max_bytes=self._limits.max_file_bytes)
+            before.content.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as error:
+            raise PatchError(PatchFailure.INVALID_TEXT) from error
+        except WorkspaceError as error:
+            raise PatchError(PatchFailure.PATH_NOT_ELIGIBLE) from error
+        if hashlib.sha256(before.content).hexdigest() != expected_current_sha256:
+            raise PatchError(PatchFailure.SOURCE_CHANGED)
+        replacement_bytes = replacement.content.encode("utf-8", errors="strict")
+        workspace_report = self._manager.check_integrity(self._handle)
+        projected_total = workspace_report.total_bytes
+        projected_total += len(replacement_bytes) - len(before.content)
+        if projected_total > self._limits.max_total_bytes:
+            raise PatchError(PatchFailure.LIMIT_EXCEEDED)
+        if _changed_line_count(before.content, replacement_bytes) > self._limits.max_changed_lines:
+            raise PatchError(PatchFailure.LIMIT_EXCEEDED)
+
     def _validate_shape(self, proposal: PatchProposal) -> None:
         if len(proposal.replacements) > self._limits.max_files:
             raise PatchError(PatchFailure.LIMIT_EXCEEDED)
@@ -310,6 +437,16 @@ def _parse_proposal(proposal: PatchProposal) -> PatchProposal:
         return PatchProposal.model_validate(proposal, strict=True, extra="forbid")
     except (ValidationError, TypeError, ValueError) as error:
         raise PatchError(PatchFailure.INVALID_PROPOSAL) from error
+
+
+def _workspace_failure(error: WorkspaceError) -> PatchFailure:
+    if error.code is WorkspaceErrorCode.SOURCE_CHANGED:
+        return PatchFailure.SOURCE_CHANGED
+    if error.code in {WorkspaceErrorCode.UNSUPPORTED_ENTRY, WorkspaceErrorCode.OWNERSHIP_MISMATCH}:
+        return PatchFailure.PATH_NOT_ELIGIBLE
+    if error.code is WorkspaceErrorCode.LIMIT_EXCEEDED:
+        return PatchFailure.LIMIT_EXCEEDED
+    return PatchFailure.STAGING_FAILED
 
 
 def _validate_relative_path(path: str) -> None:

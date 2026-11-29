@@ -368,3 +368,29 @@ do not claim that a workload ran. The manual smoke harness requires an inspected
 created container, observed workload start, the expected workload timeout duration,
 successful owned cleanup, and unchanged source files before it accepts the timeout
 scenario; cleanup alone is not verification evidence.
+
+## Phase 5.4 repair and verification boundary
+
+The repair loop is disabled unless trusted code enables staging, verification,
+and (separately) repair. It accepts one existing eligible file and retains its
+original baseline hash. A repair must name that same relative path and the exact
+current staged hash. `PatchStager.revise()` reauthorizes and verifies the entire
+staging state immediately before a compare-and-swap replacement; stale hashes,
+unrelated modifications, link substitutions, and ambiguous writes stop the run.
+
+Only fixed Python syntax and configured trusted pytest files can run. Model
+output cannot choose a command, image, test target or Docker context. Verification
+is sequential and requires an unchanged candidate snapshot. A verified result
+requires the concrete Docker CLI backend and complete evidence for both checks;
+fake, partial, timed-out, truncated, cancelled, denied, resource-limited,
+cleanup-failed, or infrastructure-error results cannot qualify. Passing checks
+do not prove arbitrary task correctness. The source repository is never mutated.
+
+Failure output is bounded and labeled untrusted. Offline mock repair may receive
+it directly. Any non-mock repair provider additionally requires a per-run grant
+bound to the exact run, workspace identity and candidate path, separately
+covering candidate source, patch and verifier output. The grant is rechecked
+before each request. No Docker error body, host path, credential or environment
+value is included. The Phase 5.3 continuation is not resumed; each repair is a
+fresh typed `propose_patch` request. Budgets and event metadata remain bounded
+across the run.

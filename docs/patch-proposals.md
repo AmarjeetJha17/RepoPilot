@@ -64,6 +64,30 @@ disclosure still requires the trusted Phase 5.2 grant. The offline demonstration
 mock responses and makes no network or Docker calls.
 
 Linux descriptor-relative filesystem protections are available only on supported Linux workspaces;
-native Windows skips do not verify those guarantees. No source application, model-generated command
-execution, automated repair loop, or independent coding-task verification is part of Phase 5.3.
-See [SECURITY.md](../SECURITY.md) and [TESTING.md](../TESTING.md) for threat and evidence details.
+native Windows skips do not verify those guarantees. Phase 5.4 adds an explicitly enabled bounded
+repair workflow in `RepairLoopOrchestrator`. It stages one initial proposal and at most two repairs
+for that same file. Each repair is a fresh provider request with exactly one typed proposal and must
+use the current staged hash; `PatchStager.revise()` retains the original baseline and uses a
+descriptor-relative compare-and-swap write. Stale hashes and any unrelated staged changes stop the
+loop.
+
+Verification commands and test paths come only from trusted application configuration. The loop
+runs fixed Python syntax validation followed by pytest in the existing sandbox. `verified_checks_passed`
+requires complete evidence from the concrete Docker backend for both commands, the same candidate
+workspace digest, expected pinned image digest, successful cleanup, untruncated output, and no
+workspace mutation. Passing fake results are reported as `staged_not_verified`. Fixed check success
+does not prove arbitrary task correctness.
+
+Repair feedback is disabled for non-mock providers unless a separate per-run grant binds the run,
+workspace identity, authorized candidate path, source and patch disclosure, verifier-output
+disclosure, and feedback-byte ceiling. The repair session does not continue the terminated Phase
+5.3 proposal continuation or fabricate assistant/tool history. It sends only candidate context and
+bounded, untrusted fixed-check output. Provider credentials and host paths are not included. The
+source repository remains outside the staging and sandbox write paths.
+
+Run the deterministic fake-backend demo with `uv run python scripts/demo_repair_loop.py`. To opt in
+to the real rootless Docker probe, provide a reviewed local image digest with
+`--image registry/repository@sha256:<digest>` and optionally `--docker-context rootless`. Preflight
+is read-only; when prerequisites are unavailable it reports `docker_probe=NOT_RUN` and does not pull
+the image. See [SECURITY.md](../SECURITY.md), [TESTING.md](../TESTING.md), and
+[docker-verification.md](docker-verification.md) for evidence limits.

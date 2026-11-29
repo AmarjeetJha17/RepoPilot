@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -94,10 +95,23 @@ class PatchProposalOrchestrator:
         config: MultiStepConfig,
         *,
         allow_staged_writes: bool = False,
+        max_generated_patch_bytes: int | None = None,
+        max_changed_lines: int | None = None,
     ) -> PatchProposalWorkflowResult:
         """Validate a proposed replacement and stage it only after trusted opt-in."""
         if not isinstance(allow_staged_writes, bool):
             raise TypeError("Staged-write permission must be a boolean.")
+        if max_generated_patch_bytes is not None and (
+            type(max_generated_patch_bytes) is not int
+            or not 1
+            <= max_generated_patch_bytes
+            <= getattr(getattr(self._stager, "limits", None), "max_file_bytes", 1_000_000)
+        ):
+            raise ValueError("Generated patch byte limit is outside trusted staging limits.")
+        if max_changed_lines is not None and (
+            type(max_changed_lines) is not int or not 1 <= max_changed_lines <= 20_000
+        ):
+            raise ValueError("Changed-line limit is outside trusted application limits.")
         if not self._dispatcher.is_bound_to(
             self._manager, self._handle, config.run_id
         ) or not self._stager.is_bound_to_run(self._manager, self._handle, str(config.run_id)):
@@ -125,6 +139,23 @@ class PatchProposalOrchestrator:
                 failure_code=PatchFailure.SOURCE_CHANGED.value,
             )
         validation = self._stager.validate_proposal(proposal)
+        if validation.valid and max_generated_patch_bytes is not None:
+            replacement_bytes = len(proposal.replacements[0].content.encode("utf-8"))
+            if replacement_bytes > max_generated_patch_bytes:
+                validation = type(validation)(False, PatchFailure.LIMIT_EXCEEDED)
+        if validation.valid and max_changed_lines is not None:
+            replacement = proposal.replacements[0]
+            baseline = self._manager.baseline_content(self._handle, replacement.path)
+            before = baseline.decode("utf-8", errors="strict").splitlines()
+            after = replacement.content.splitlines()
+            matcher = difflib.SequenceMatcher(a=before, b=after)
+            changed_lines = sum(
+                (old_end - old_start) + (new_end - new_start)
+                for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes()
+                if tag != "equal"
+            )
+            if changed_lines > max_changed_lines:
+                validation = type(validation)(False, PatchFailure.LIMIT_EXCEEDED)
         if not isinstance(validation, PatchValidationResult) or not validation.valid:
             reason = (
                 validation.reason

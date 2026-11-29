@@ -233,3 +233,22 @@ not invoke it. The harness defaults to the trusted `default` Docker context and
 supports explicit operator selection of `rootless`; it rejects other context
 names and remote or environment-overridden endpoints. Real Docker is NOT_RUN on the Windows development host. Native
 Windows skips never count as Linux boundary verification.
+
+## Phase 5.4 repair workflow
+
+`tests/integration/test_repair_loop_demo.py` uses a deterministic mock provider
+and fake backend over a disposable synthetic repository. It observes an initial
+test failure, a repair with the staged candidate's current hash, and simulated
+passing checks. The result must remain `staged_not_verified`; this is offline
+workflow coverage, not Docker or task-correctness evidence. Revision CAS and
+security boundaries have separate Linux tests in
+`tests/security/test_patch_staging_revision.py`, while typed evidence rules are
+covered in `tests/unit/test_repair_loop.py`.
+
+The real probe is opt-in: set `REPOPILOT_REPAIR_IMAGE` to a reviewed local
+`repository@sha256:<digest>` and optionally `REPOPILOT_DOCKER_CONTEXT=rootless`,
+then run `uv run pytest tests/integration/test_repair_loop_docker_probe.py -q`.
+Without an image it is skipped; when readiness is absent it reports the test as
+skipped with a safe `NOT_RUN` reason. A passing real probe requires both fixed
+checks to have complete Docker evidence. Routine checks make no model API calls
+and do not pull an image.

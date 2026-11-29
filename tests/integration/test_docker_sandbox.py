@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from repopilot.sandbox.docker_backend import DockerCliBackend
 from repopilot.sandbox.execution import (
     BackendExecution,
     ExecutionStatus,
@@ -67,6 +68,18 @@ def test_syntax_failure_is_distinct_and_source_remains_unchanged(tmp_path: Path)
         FakeDockerBackend(),
     )
     try:
+        assert runner.is_bound_to_run(manager, handle, "sandbox-integration")
+        assert not runner.is_bound_to_run(manager, handle, "another-run")
+        assert not runner.is_trusted_real_backend
+        real_backend_runner = SandboxRunner(
+            manager,
+            handle,
+            authorization,
+            SandboxConfig("example.invalid/repopilot@sha256:" + "c" * 64),
+            DockerCliBackend(),
+        )
+        assert real_backend_runner.is_trusted_real_backend
+
         result = asyncio.run(
             runner.run(SandboxRequest(VerificationCommand.PYTHON_SYNTAX, ("module.py",)))
         )

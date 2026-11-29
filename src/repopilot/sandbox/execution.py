@@ -274,6 +274,40 @@ class SandboxRunner:
         )
         self._policy = policy or DefaultPolicyEngine(self._policy_registry)
 
+    @property
+    def limits(self) -> SandboxLimits:
+        """Return the trusted execution ceilings configured for this runner."""
+        return self._limits
+
+    @property
+    def image_reference(self) -> str:
+        """Return the operator-selected immutable image reference."""
+        return self._config.image
+
+    @property
+    def image_digest(self) -> str:
+        """Return the pinned digest portion of the trusted image reference."""
+        return self._config.image.split("@")[1]
+
+    @property
+    def is_trusted_real_backend(self) -> bool:
+        """Only the concrete Docker CLI backend can provide real-container evidence."""
+        from repopilot.sandbox.docker_backend import DockerCliBackend
+
+        return type(self._backend) is DockerCliBackend
+
+    def is_bound_to_run(
+        self, manager: WorkspaceManager, handle: WorkspaceHandle, run_id: str
+    ) -> bool:
+        """Check exact manager, handle, run, identity, and sandbox authorization binding."""
+        return (
+            self._manager is manager
+            and self._handle is handle
+            and self._authorization.run_id == run_id
+            and self._authorization.workspace_identity == workspace_identity_for_handle(handle)
+            and self._authorization.workspace is ExecutionWorkspace.SANDBOX
+        )
+
     async def run(
         self,
         request: SandboxRequest,
