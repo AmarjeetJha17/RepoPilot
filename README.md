@@ -55,7 +55,7 @@ uv run python scripts/openai_smoke.py --model YOUR_MODEL_ID
 
 This sends only a fixed “reply with OK” prompt, has a 15-second timeout, and
 does not read repository files or execute tools. It reports success without
-printing the model response. The adapter currently supports completed text
+printing the model response. The single-decision adapter supports completed text
 responses and function-call proposals. It rejects mixed text and function-call
 outputs, reasoning items, refusals, incomplete responses, and other output
 types because the provider-neutral response contract cannot preserve their
@@ -78,9 +78,7 @@ implemented yet. Phase 4.4 adds a bounded safe patch proposal/staging API for
 existing UTF-8 files in an owned staging workspace. It does not apply patches to
 the source repository, execute replacement content, or connect patch staging to
 the agent loop.
-Native Windows and macOS workspace preparation fails closed; use Linux or WSL2. Unsupported OpenAI
-reasoning continuation remains rejected because the provider-neutral contract
-cannot preserve its opaque state.
+Use Linux or WSL2 for workspace preparation and the stored-response probe below.
 The OpenAI adapter has not been tested against a live API invocation. Phase 4.5 adds a policy-gated
 Docker runner for fixed Python syntax and pytest checks. It is not connected to the agent loop or
 CLI. The concrete Docker backend requires Linux, a local isolated daemon, and an operator-provided
@@ -146,15 +144,23 @@ and order, and returns actual bounded results as untrusted tool feedback. Any
 invalid, denied, approval-required, or failed call stops the workflow. Request,
 tool-call, run-time, feedback, conversation, and event budgets are finite.
 
-Only `MockModelProvider` supports multi-step continuation with repository feedback
-in this milestone, so this mode is offline and deterministic. The trusted
-`MultiStepConfig.allow_repository_feedback` option is required and defaults to
-false. `OpenAIModelProvider`
-continues to support its existing single request, but advertises continuation and
-repository feedback as unsupported; its proposed read may be executed locally by
-the opt-in workflow, but no result is sent back and no follow-up request is made.
-There is no external-provider disclosure switch, CLI command, shell/Git/Docker
-execution, patch staging, source write, or independent verification in this mode.
+The default feedback workflow uses the deterministic mock. For an operator-approved
+live probe, configure `OPENAI_API_KEY` and choose an exact Responses model snapshot
+that supports stored responses and custom functions. From Linux or WSL2, run
+
+```bash
+uv run python scripts/verify_openai_continuation.py --model "$MODEL_SNAPSHOT" --approve-paid-stored-fixture
+```
+
+This authorizes paid requests and OpenAI storage of a fixed prompt and a generated
+`example.py` fixture. The probe accepts no repository path. Its limits are three requests,
+1,024 output tokens per request, 4 KiB total result content, and 90 seconds overall.
+Earlier context can incur input-token charges on each turn. Reported usage limits apply
+after responses arrive. The default data retention for stored responses is at least 30 days.
+Zero Data Retention projects cannot use this strategy. See [OpenAI data controls](https://developers.openai.com/api/docs/guides/your-data).
+
+`continuation_observed` means the model returned text after a real read. The probe grants
+only staging reads and has no integration with Git, Docker, patch staging, or live writes.
 A model's text response ends the run as `PARTIAL`, never `COMPLETED` or verified.
 
 ### Linux workspace checks from Windows

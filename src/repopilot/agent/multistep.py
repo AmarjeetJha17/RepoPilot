@@ -8,7 +8,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID
@@ -23,6 +23,7 @@ from repopilot.agent.budget import (
 from repopilot.agent.contracts import ToolResult
 from repopilot.agent.state import RunState, RunStatus, create_run, transition_run
 from repopilot.providers.base import (
+    ContinuationUnsupportedError,
     FinishReason,
     ModelIdentifier,
     ModelMessage,
@@ -31,6 +32,8 @@ from repopilot.providers.base import (
     ModelRequest,
     ModelRole,
     ProviderErrorCode,
+    ProviderIncompleteError,
+    ScopedContinuation,
     TextResponse,
     ToolCallResponse,
 )
@@ -237,6 +240,7 @@ class MultiStepAgentOrchestrator:
             ModelMessage(ModelRole.USER, config.task),
         ]
         response_text: str | None = None
+        continuation: object | None = None
         error_code: MultiStepErrorCode | None = None
         budget_reason: BudgetReasonCode | None = None
         event_bytes = 0
@@ -263,7 +267,7 @@ class MultiStepAgentOrchestrator:
                 event_type,
                 run.status,
                 model,
-                call_id,
+                call_id if continuation is None else None,
                 tool_name,
                 execution_status,
                 reason_code,
@@ -351,16 +355,29 @@ class MultiStepAgentOrchestrator:
                     MultiStepErrorCode.CONVERSATION_LIMIT.value,
                     error=MultiStepErrorCode.CONVERSATION_LIMIT,
                 )
-            try:
-                timeout = budget.begin_model_request(config.request_timeout_seconds)
-            except BudgetExceededError as error:
-                return budget_failure(error)
             request = ModelRequest(
                 config.model,
                 tuple(conversation),
                 tuple(self._registry.export_schemas()),
-                timeout,
+                config.request_timeout_seconds,
+                run_id=config.run_id,
+                workspace_binding=getattr(self._dispatcher, "disclosure_binding", None),
+                continuation=continuation,
             )
+            try:
+                if isinstance(self._provider, ScopedContinuation):
+                    self._provider.validate_scope(request)
+                timeout = budget.begin_model_request(config.request_timeout_seconds)
+            except ContinuationUnsupportedError:
+                return finish(
+                    MultiStepOutcome.CONTINUATION_UNSUPPORTED,
+                    RunStatus.PARTIAL,
+                    "repository_feedback_disabled",
+                    error=MultiStepErrorCode.REPOSITORY_FEEDBACK_DISABLED,
+                )
+            except BudgetExceededError as error:
+                return budget_failure(error)
+            request = replace(request, timeout_seconds=timeout)
             add_event(MultiStepEventType.MODEL_REQUESTED, model=config.model)
             deadline_limited = timeout < config.request_timeout_seconds
             timeout_scope = asyncio.timeout(timeout)
@@ -382,6 +399,23 @@ class MultiStepAgentOrchestrator:
                     RunStatus.FAILED,
                     MultiStepErrorCode.PROVIDER_TIMEOUT.value,
                     error=MultiStepErrorCode.PROVIDER_TIMEOUT,
+                )
+            except ContinuationUnsupportedError:
+                return finish(
+                    MultiStepOutcome.CONTINUATION_UNSUPPORTED,
+                    RunStatus.PARTIAL,
+                    "continuation_unsupported",
+                    error=MultiStepErrorCode.CONTINUATION_UNSUPPORTED,
+                )
+            except ProviderIncompleteError as incomplete:
+                try:
+                    budget.account_usage(
+                        f"multi-step-request-{budget.model_requests}", incomplete.usage
+                    )
+                except BudgetExceededError as error:
+                    return budget_failure(error)
+                return finish(
+                    MultiStepOutcome.INCOMPLETE_RESPONSE, RunStatus.PARTIAL, "incomplete_response"
                 )
             except ModelProviderError as error:
                 if (
@@ -446,6 +480,7 @@ class MultiStepAgentOrchestrator:
                     else MultiStepOutcome.INCOMPLETE_RESPONSE
                 )
                 return finish(outcome, RunStatus.PARTIAL, outcome.value)
+            continuation = response.continuation
             result = await self._execute_response(
                 response, config, budget, move, finish, add_event, tool_results
             )

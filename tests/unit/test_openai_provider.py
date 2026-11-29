@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 
@@ -19,6 +20,7 @@ from repopilot.providers.adapters.openai import (
     OpenAIModelProvider,
 )
 from repopilot.providers.base import (
+    ContinuationUnsupportedError,
     FinishReason,
     InvalidProviderResponseError,
     ModelIdentifier,
@@ -293,6 +295,13 @@ def test_invalid_provider_identifier_fails_before_sdk_call() -> None:
             )
         )
 
+    assert client.responses.calls == []
+
+
+def test_single_decision_client_cannot_replay_a_stored_session():
+    provider, client = _provider(_response())
+    with pytest.raises(ContinuationUnsupportedError):
+        asyncio.run(provider.next_action(replace(_request(), continuation=object())))
     assert client.responses.calls == []
 
 

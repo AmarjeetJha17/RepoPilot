@@ -1,16 +1,23 @@
 """OpenAI Responses API adapter for the provider-neutral model contracts."""
 
 import asyncio
+import hashlib
 import json
-from collections.abc import Mapping
+import re
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import replace
 from typing import cast
+from uuid import UUID
 
 import openai
 from openai import AsyncOpenAI
 from openai.types.responses import FunctionToolParam, Response, ResponseInputParam
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
 from repopilot.agent.contracts import ToolCall
 from repopilot.providers.base import (
+    ContinuationUnsupportedError,
     FinishReason,
     InvalidProviderResponseError,
     ModelIdentifier,
@@ -19,6 +26,7 @@ from repopilot.providers.base import (
     ModelResponse,
     ModelRole,
     ProviderAuthenticationError,
+    ProviderIncompleteError,
     ProviderPermanentError,
     ProviderRateLimitError,
     ProviderTimeoutError,
@@ -59,15 +67,51 @@ class OpenAIModelProvider:
         """Request one response, propagate cancellation, and expose only safe typed failures."""
         if request.model.provider_id != _PROVIDER_ID:
             raise ProviderPermanentError()
+        if request.continuation is not None:
+            raise ContinuationUnsupportedError()
         input_items = _translate_messages(request.messages)
         tools = _translate_tools(request.tools)
+        response = await self._create(request, input_items, tools)
+        return _normalize_response(response, {str(tool["name"]) for tool in tools})
+
+    @contextmanager
+    def stored_read_session(
+        self,
+        *,
+        run_id: UUID,
+        model: ModelIdentifier,
+        workspace_binding: object,
+        approved_path: str,
+        approved_sha256: str,
+    ) -> Iterator["StoredReadSession"]:
+        """Open one foreground run after operator consent to storage and exact file disclosure."""
+        session = StoredReadSession(
+            self, run_id, model, workspace_binding, approved_path, approved_sha256
+        )
+        try:
+            yield session
+        finally:
+            session.expire()
+
+    async def _create(
+        self,
+        request: ModelRequest,
+        input_items: list[dict[str, object]],
+        tools: list[dict[str, object]],
+        *,
+        stored: bool = False,
+        previous: str | None = None,
+    ) -> Response:
         try:
             async with asyncio.timeout(request.timeout_seconds):
-                response = await self._client.with_options(max_retries=0).responses.create(
+                return await self._client.with_options(max_retries=0).responses.create(
                     model=request.model.model_id,
                     input=cast(ResponseInputParam, input_items),
                     tools=cast(list[FunctionToolParam], tools),
                     timeout=request.timeout_seconds,
+                    store=True if stored else openai.omit,
+                    previous_response_id=previous if previous else openai.omit,
+                    max_output_tokens=1024 if stored else openai.omit,
                 )
         except openai.AuthenticationError as error:
             raise ProviderAuthenticationError() from error
@@ -89,8 +133,177 @@ class OpenAIModelProvider:
             raise ProviderPermanentError() from error
         except TimeoutError as error:
             raise ProviderTimeoutError() from error
-        allowed_names = {name for tool in tools if isinstance((name := tool.get("name")), str)}
-        return _normalize_response(response, allowed_names)
+
+
+class StoredReadSession:
+    """Single-run disclosure grant. A failed or cancelled send consumes its local reference."""
+
+    supports_conversation_continuation = True
+    allows_repository_feedback = True
+
+    def __init__(
+        self,
+        provider: OpenAIModelProvider,
+        run_id: UUID,
+        model: ModelIdentifier,
+        workspace_binding: object,
+        path: str,
+        sha256: str,
+    ) -> None:
+        if (
+            workspace_binding is None
+            or model.provider_id != _PROVIDER_ID
+            or not re.fullmatch(r"[a-zA-Z0-9_-]+\.py", path)
+            or not re.fullmatch(r"[a-f0-9]{64}", sha256)
+        ):
+            raise ValueError("Invalid stored read scope.")
+        self._provider = provider
+        self._run_id = run_id
+        self._model = model
+        self._workspace = workspace_binding
+        self._path = path
+        self._sha256 = sha256
+        self._active = True
+        self._token: object | None = None
+        self._previous: str | None = None
+        self._expected: tuple[str, ...] = ()
+        self._approved_calls = False
+        self._seen: set[str] = set()
+        self._responses: set[str] = set()
+        self._requests = self._bytes = self._history_size = 0
+        self._expired = False
+
+    def expire(self) -> None:
+        self._expired = True
+        self._previous = self._token = None
+        self._responses.clear()
+
+    def validate_scope(self, request: ModelRequest) -> None:
+        """Check run binding and actual disclosures before reserving a model request."""
+        self._input(request)
+
+    def _input(self, request: ModelRequest) -> list[dict[str, object]]:
+        if (
+            not self._active
+            or self._expired
+            or request.run_id != self._run_id
+            or request.model != self._model
+            or request.workspace_binding is not self._workspace
+            or request.continuation is not self._token
+            or self._requests >= 3
+        ):
+            raise ContinuationUnsupportedError()
+        if self._previous is None:
+            if tuple(m.role for m in request.messages) != (ModelRole.SYSTEM, ModelRole.USER):
+                raise ContinuationUnsupportedError()
+            return _translate_messages(request.messages)
+        return self._outputs(request.messages[self._history_size :])
+
+    async def next_action(self, request: ModelRequest) -> ModelResponse:
+        items = self._input(request)
+        self._active = False
+        previous = self._previous
+        self._token = self._previous = None
+        tools = [t for t in _translate_tools(request.tools) if t["name"] == "repo_read_text"]
+        if len(tools) != 1:
+            raise ContinuationUnsupportedError()
+        if previous is not None:
+            self._bytes += sum(len(str(item["output"]).encode()) for item in items)
+        self._requests += 1
+        response = await self._provider._create(
+            request, items, tools, stored=True, previous=previous
+        )
+        if (
+            self._expired
+            or not isinstance(response, Response)
+            or response.model != self._model.model_id
+            or response.previous_response_id != previous
+            or not isinstance(response.id, str)
+            or not re.fullmatch(r"resp_[A-Za-z0-9_-]{1,200}", response.id)
+            or response.id in self._responses
+        ):
+            raise ContinuationUnsupportedError()
+        if response.status == "incomplete":
+            raise ProviderIncompleteError(_normalize_usage(response.usage))
+        if len(response.model_dump_json(warnings=False).encode()) > 32768:
+            raise ContinuationUnsupportedError()
+        result = _normalize_response(response, {"repo_read_text"}, stored=True)
+        if isinstance(result, ToolCallResponse):
+            self._expected = tuple(c.id for c in result.tool_calls)
+            self._approved_calls = all(
+                c.arguments.get("path") == self._path for c in result.tool_calls
+            )
+            if self._seen.intersection(self._expected):
+                raise ContinuationUnsupportedError()
+            self._seen.update(self._expected)
+            self._responses.add(response.id)
+            self._previous, self._token = response.id, object()
+            self._history_size = len(request.messages)
+            self._active = True
+            return replace(result, continuation=self._token)
+        return result
+
+    def _outputs(self, delta: tuple[ModelMessage, ...]) -> list[dict[str, object]]:
+        if (
+            not self._approved_calls
+            or len(delta) != 1 + len(self._expected)
+            or delta[0].role is not ModelRole.ASSISTANT
+            or tuple(c.id for c in delta[0].tool_calls) != self._expected
+        ):
+            raise ContinuationUnsupportedError()
+        items: list[dict[str, object]] = []
+        total = self._bytes
+        for call, msg in zip(delta[0].tool_calls, delta[1:], strict=True):
+            if (
+                msg.role is not ModelRole.TOOL
+                or msg.tool_call_id != call.id
+                or msg.tool_calls
+                or call.name != "repo_read_text"
+                or call.arguments.get("path") != self._path
+            ):
+                raise ContinuationUnsupportedError()
+            total += len(msg.content.encode())
+            if total > 4096:
+                raise ContinuationUnsupportedError()
+            try:
+                envelope = json.loads(msg.content, object_pairs_hook=_unique_json_object)
+            except (ValueError, RecursionError):
+                raise ContinuationUnsupportedError() from None
+            payload = envelope.get("payload") if isinstance(envelope, dict) else None
+            content = payload.get("text") if isinstance(payload, dict) else None
+            if (
+                not isinstance(content, str)
+                or hashlib.sha256(content.encode()).hexdigest() != self._sha256
+            ):
+                raise ContinuationUnsupportedError()
+            lines = len(content.splitlines())
+            expected = {
+                "status": "success",
+                "executed": True,
+                "truncated": False,
+                "reason_code": None,
+                "trust": "untrusted_repository_data",
+                "payload": {
+                    "text": content,
+                    "path": self._path,
+                    "sha256": self._sha256,
+                    "baseline_matches": True,
+                    "truncated": False,
+                    "start_line": 1,
+                    "end_line_exclusive": lines + 1,
+                    "total_lines": lines,
+                },
+            }
+            # Canonicalize to exclude extra fields, duplicate keys and arbitrary whitespace.
+            encoded = json.dumps(
+                envelope, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            )
+            if encoded != json.dumps(
+                expected, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            ):
+                raise ContinuationUnsupportedError()
+            items.append({"type": "function_call_output", "call_id": call.id, "output": encoded})
+        return items
 
 
 def _translate_messages(messages: tuple[ModelMessage, ...]) -> list[dict[str, object]]:
@@ -199,7 +412,9 @@ def _translate_tools(tools: tuple[Mapping[str, object], ...]) -> list[dict[str, 
     return translated
 
 
-def _normalize_response(response: object, allowed_tool_names: set[str]) -> ModelResponse:
+def _normalize_response(
+    response: object, allowed_tool_names: set[str], *, stored: bool = False
+) -> ModelResponse:
     if (
         not isinstance(response, Response)
         or response.status != "completed"
@@ -216,6 +431,10 @@ def _normalize_response(response: object, allowed_tool_names: set[str]) -> Model
     calls: list[ToolCall] = []
     call_ids: set[str] = set()
     for item in output:
+        if stored and isinstance(item, ResponseReasoningItem):
+            if item.type != "reasoning" or not item.id or item.status not in (None, "completed"):
+                raise ContinuationUnsupportedError()
+            continue  # The server retains the original item in the referenced response.
         if getattr(item, "status", "completed") != "completed":
             raise InvalidProviderResponseError()
         item_type = getattr(item, "type", None)
@@ -259,6 +478,8 @@ def _normalize_response(response: object, allowed_tool_names: set[str]) -> Model
             call_ids.add(call_id)
             calls.append(ToolCall(id=call_id, name=name, arguments=parsed))
         else:
+            if stored:
+                raise ContinuationUnsupportedError()
             # Reasoning and other output items need provider continuation data not in ModelResponse.
             raise InvalidProviderResponseError()
     if calls and texts and any(text.strip() for text in texts):

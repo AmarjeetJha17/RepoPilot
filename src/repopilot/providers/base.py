@@ -1,10 +1,13 @@
 """Provider-neutral request, response, and error contracts."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from math import isfinite
-from typing import ClassVar, Literal, Protocol
+from typing import ClassVar, Literal, Protocol, runtime_checkable
+from uuid import UUID
 
 from repopilot.agent.contracts import ToolCall
 
@@ -97,6 +100,20 @@ class ProviderPermanentError(ModelProviderError):
     safe_message = "Model provider reported a permanent failure."
 
 
+class ContinuationUnsupportedError(ModelProviderError):
+    """Stored state or the disclosure scope cannot support this turn."""
+
+    safe_message = "Provider continuation is unavailable for this turn."
+
+
+class ProviderIncompleteError(ModelProviderError):
+    """No completed decision was available, including when reasoning used the token cap."""
+
+    def __init__(self, usage: TokenUsage | None) -> None:
+        super().__init__()
+        self.usage = usage
+
+
 @dataclass(frozen=True, slots=True)
 class ModelIdentifier:
     """Provider and model names without SDK-specific configuration fields."""
@@ -144,6 +161,9 @@ class ModelRequest:
     messages: tuple[ModelMessage, ...]
     tools: tuple[Mapping[str, object], ...] = ()
     timeout_seconds: float = 60.0
+    run_id: UUID | None = None
+    workspace_binding: object | None = field(default=None, repr=False)
+    continuation: object | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.model, ModelIdentifier):
@@ -213,6 +233,7 @@ class ToolCallResponse:
     tool_calls: tuple[ToolCall, ...]
     finish_reason: FinishReason
     usage: TokenUsage | None = None
+    continuation: object | None = field(default=None, repr=False)
     kind: Literal["tool_calls"] = field(default="tool_calls", init=False)
 
     def __post_init__(self) -> None:
@@ -232,6 +253,13 @@ class ToolCallResponse:
 
 
 type ModelResponse = TextResponse | ToolCallResponse
+
+
+@runtime_checkable
+class ScopedContinuation(Protocol):
+    """Authorize a request before it is counted as a model invocation."""
+
+    def validate_scope(self, request: ModelRequest) -> None: ...
 
 
 class ModelProvider(Protocol):

@@ -65,8 +65,8 @@ flowchart TD
   dispatcher; it does not stage patches or claim verification.
 - `providers`: model I/O normalization and provider error classification; bounded retries belong
   to the agent runtime. The OpenAI Responses adapter translates text and function-call history
-  with correlated call IDs and rejects reasoning/continuation items the neutral response contract
-  cannot represent.
+  with correlated call IDs. Its optional stored session keeps the provider response reference
+  private and gives the orchestrator a single-use continuation handle.
 - `context`: `RepositoryIntelligence` performs read-only bounded discovery, UTF-8 excerpts,
   literal search, Python AST indexing, and deterministic context selection over a manager-issued
   staged-workspace read capability. It does not call providers or grant tool execution.
@@ -175,8 +175,7 @@ The existing `AgentOrchestrator` makes at most one provider request. Text respon
 `PARTIAL`; invalid or denied tool proposals terminate as `BLOCKED`; approval-required proposals
 remain `AWAITING_APPROVAL`; and policy-allowed proposals terminate as `PARTIAL` because they
 still await a future execution layer. An `ALLOW` is not execution, and this cycle creates neither
-tool results nor verification evidence. The OpenAI adapter's unsupported reasoning continuation
-remains rejected until the provider-neutral contract can preserve its continuation state.
+tool results nor verification evidence. The single-decision OpenAI adapter rejects reasoning items.
 
 Phase 4.7 adds a separate, explicitly invoked `MultiStepAgentOrchestrator`. It starts from a trusted
 task, a caller-selected model, and a `ReadOnlyToolDispatcher` already bound to an active staging
@@ -188,11 +187,13 @@ dispatcher errors stop the run; no failed or skipped call is described as execut
 `EXECUTING → PLANNING` lifecycle edge represents another decision after successful read-only
 observations. The existing single-decision API is unchanged.
 
-Only the deterministic offline mock advertises both conversation continuation and repository
-feedback support. Trusted `MultiStepConfig.allow_repository_feedback` must also be explicitly set;
-it defaults to false. The OpenAI adapter explicitly advertises neither; a tool proposal can be
-handled locally, but its result is never sent back to that provider, and no subsequent request is
-made.
+The offline mock supports replay of local history. The opt-in OpenAI stored session passes
+an opaque one-use Python object from proposal to follow-up. Only the issuing session maps
+it to a real response ID and the ordered outstanding call IDs. The adapter sends
+`previous_response_id` and new `function_call_output` items. The provider retains reasoning
+items in the chain. The adapter never renders or persists reasoning text. Session exit,
+cancellation and ambiguous failures invalidate local continuation. Resumption after restart
+is unsupported. The ordinary OpenAI adapter retains its single-decision behavior.
 Every request, call proposal, run duration, feedback message, total conversation, and in-memory
 event stream has a finite trusted ceiling. Runs end as `PARTIAL` for a text answer or a limit,
 `BLOCKED` for an invalid/denied call, `AWAITING_APPROVAL` if the dispatcher reports that status,
