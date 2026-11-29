@@ -18,10 +18,13 @@ from repopilot.providers.base import (
     ModelRequest,
     ModelRole,
     ProviderIncompleteError,
+    ProviderPermanentError,
     ProviderTimeoutError,
     TextResponse,
+    ToolCallResponse,
 )
 from repopilot.tools import create_readonly_tool_registry
+from repopilot.tools.proposals import create_patch_proposal_registry
 
 MODEL = ModelIdentifier("openai", "test-snapshot")
 TEXT = "VALUE = 17\n"
@@ -89,7 +92,38 @@ def output():
     )
 
 
-def setup_session(*responses):
+def proposal_response(previous="resp_one"):
+    return Response.model_construct(
+        id="resp_proposal",
+        model=MODEL.model_id,
+        previous_response_id=previous,
+        status="completed",
+        output=[
+            ResponseReasoningItem(id="rs_proposal", type="reasoning", summary=[]),
+            ResponseFunctionToolCall(
+                name="propose_patch",
+                call_id="proposal_call",
+                arguments=json.dumps(
+                    {
+                        "schema_version": 1,
+                        "replacements": [
+                            {
+                                "path": "example.py",
+                                "operation": "replace_text",
+                                "expected_sha256": DIGEST,
+                                "content": "VALUE = 18\n",
+                            }
+                        ],
+                    }
+                ),
+                type="function_call",
+                status="completed",
+            ),
+        ],
+    )
+
+
+def setup_session(*responses, proposals=False):
     client = MagicMock()
     create = AsyncMock(side_effect=responses)
     client.with_options.return_value.responses.create = create
@@ -101,10 +135,13 @@ def setup_session(*responses):
         approved_path="example.py",
         approved_sha256=DIGEST,
     )
+    tools = create_readonly_tool_registry().export_schemas()
+    if proposals:
+        tools.extend(create_patch_proposal_registry().export_schemas())
     request = ModelRequest(
         MODEL,
         (ModelMessage(ModelRole.SYSTEM, "rules"), ModelMessage(ModelRole.USER, "task")),
-        tuple(create_readonly_tool_registry().export_schemas()),
+        tuple(tools),
         run_id=run,
         workspace_binding=workspace,
     )
@@ -144,6 +181,43 @@ def test_only_new_correlated_results_are_sent():
     assert [(i["type"], i["call_id"], json.loads(i["output"])) for i in second["input"]] == [
         ("function_call_output", c, json.loads(output())) for c in ("call_a", "call_b")
     ]
+
+
+def test_openai_read_session_returns_a_patch_proposal_without_replaying_it():
+    context, request, create = setup_session(
+        sdk_response(), proposal_response(previous="resp_one"), proposals=True
+    )
+
+    async def scenario():
+        with context as session:
+            first = await session.next_action(request)
+            final = await session.next_action(follow(request, first))
+            assert isinstance(final, ToolCallResponse)
+            assert final.tool_calls[0].name == "propose_patch"
+            assert final.continuation is None
+            with pytest.raises(ContinuationUnsupportedError):
+                await session.next_action(follow(request, first))
+
+    asyncio.run(scenario())
+    assert [tool["name"] for tool in create.await_args_list[0].kwargs["tools"]] == [
+        "repo_read_text",
+        "propose_patch",
+    ]
+    assert create.await_args_list[1].kwargs["previous_response_id"] == "resp_one"
+    assert create.await_args_list[1].kwargs["input"][0]["type"] == "function_call_output"
+    assert create.await_count == 2
+
+
+def test_openai_read_session_rejects_unapproved_tool_schemas_before_request():
+    context, request, create = setup_session(sdk_response())
+    altered = replace(request, tools=(*request.tools, request.tools[0]))
+
+    async def scenario():
+        with context as session, pytest.raises(ProviderPermanentError):
+            await session.next_action(altered)
+
+    asyncio.run(scenario())
+    assert create.await_count == 0
 
 
 @pytest.mark.parametrize("failure", ["parent", "id", "reasoning_status", "incomplete", "ambiguous"])

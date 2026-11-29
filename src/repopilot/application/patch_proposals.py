@@ -1,0 +1,180 @@
+"""Trusted application workflow for validating and optionally staging one model proposal."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from enum import StrEnum
+
+from repopilot.agent.multistep import (
+    MultiStepAgentOrchestrator,
+    MultiStepConfig,
+    MultiStepRunResult,
+)
+from repopilot.application.patch_staging import PatchStager
+from repopilot.providers.base import ModelProvider
+from repopilot.sandbox.patches import (
+    DiffPreview,
+    FileChangeSummary,
+    PatchFailure,
+    PatchStagingResult,
+    PatchStagingStatus,
+    PatchValidationResult,
+)
+from repopilot.sandbox.workspace import WorkspaceHandle, WorkspaceManager
+from repopilot.tools import ToolRegistry
+from repopilot.tools.dispatcher import ReadOnlyToolDispatcher
+from repopilot.tools.proposals import create_patch_proposal_registry
+
+
+class PatchProposalStatus(StrEnum):
+    """Proposal workflow result without implying independent verification."""
+
+    NO_PROPOSAL = "no_proposal"
+    INVALID_PROPOSAL = "invalid_proposal"
+    PROPOSAL_ONLY = "proposal_only"
+    STAGED = "staged"
+    PARTIAL = "partial"
+    STAGING_FAILED = "staging_failed"
+    CANCELLED = "cancelled"
+
+
+class PatchProposalWorkflowError(ValueError):
+    """Safe failure raised before provider use when trusted bindings do not match."""
+
+    def __init__(self, reason: PatchFailure) -> None:
+        self.reason = reason
+        super().__init__(reason.value)
+
+
+@dataclass(frozen=True, slots=True)
+class PatchProposalWorkflowResult:
+    """Safe staging metadata; proposal content remains only in the in-memory run result."""
+
+    run: MultiStepRunResult
+    status: PatchProposalStatus
+    staging: PatchStagingResult | None = None
+    diff: DiffPreview | None = None
+    diff_trust: str | None = None
+    failure_code: str | None = None
+    cancelled: bool = False
+
+    @property
+    def changed_files(self) -> tuple[FileChangeSummary, ...]:
+        """Return relative paths and before/after digests, never replacement bytes."""
+        return () if self.staging is None else self.staging.applied
+
+
+class PatchProposalOrchestrator:
+    """Run bounded inspection/proposal and let trusted application code decide to stage."""
+
+    def __init__(
+        self,
+        *,
+        provider: ModelProvider,
+        registry: ToolRegistry,
+        dispatcher: ReadOnlyToolDispatcher,
+        manager: WorkspaceManager,
+        handle: WorkspaceHandle,
+        stager: PatchStager,
+    ) -> None:
+        self._dispatcher = dispatcher
+        self._manager = manager
+        self._handle = handle
+        self._stager = stager
+        self._agent = MultiStepAgentOrchestrator(
+            provider=provider,
+            registry=registry,
+            dispatcher=dispatcher,
+            proposal_registry=create_patch_proposal_registry(),
+        )
+
+    async def run(
+        self,
+        config: MultiStepConfig,
+        *,
+        allow_staged_writes: bool = False,
+    ) -> PatchProposalWorkflowResult:
+        """Validate a proposed replacement and stage it only after trusted opt-in."""
+        if not isinstance(allow_staged_writes, bool):
+            raise TypeError("Staged-write permission must be a boolean.")
+        if not self._dispatcher.is_bound_to(
+            self._manager, self._handle, config.run_id
+        ) or not self._stager.is_bound_to_run(self._manager, self._handle, str(config.run_id)):
+            raise PatchProposalWorkflowError(PatchFailure.WORKSPACE_MISMATCH)
+        try:
+            integrity = self._stager.compare_to_baseline()
+        except Exception as error:
+            raise PatchProposalWorkflowError(PatchFailure.WORKSPACE_MISMATCH) from error
+        if integrity.changed_paths or integrity.added_paths or integrity.deleted_paths:
+            raise PatchProposalWorkflowError(PatchFailure.WORKSPACE_MISMATCH)
+
+        run = await self._agent.run(config)
+        proposal = run.patch_proposal
+        if proposal is None:
+            return PatchProposalWorkflowResult(run, PatchProposalStatus.NO_PROPOSAL)
+        baseline_hashes = {item.path: item.sha256 for item in self._handle.baseline.files}
+        if any(
+            baseline_hashes.get(replacement.path) != replacement.expected_sha256
+            for replacement in proposal.replacements
+        ):
+            return PatchProposalWorkflowResult(
+                run,
+                PatchProposalStatus.INVALID_PROPOSAL,
+                PatchStagingResult(PatchStagingStatus.FAILED, reason=PatchFailure.SOURCE_CHANGED),
+                failure_code=PatchFailure.SOURCE_CHANGED.value,
+            )
+        validation = self._stager.validate_proposal(proposal)
+        if not isinstance(validation, PatchValidationResult) or not validation.valid:
+            reason = (
+                validation.reason
+                if isinstance(validation, PatchValidationResult)
+                else PatchFailure.INVALID_PROPOSAL
+            )
+            reason = reason or PatchFailure.INVALID_PROPOSAL
+            return PatchProposalWorkflowResult(
+                run,
+                PatchProposalStatus.INVALID_PROPOSAL,
+                PatchStagingResult(PatchStagingStatus.FAILED, reason=reason),
+                failure_code=reason.value,
+            )
+        if not allow_staged_writes:
+            return PatchProposalWorkflowResult(run, PatchProposalStatus.PROPOSAL_ONLY)
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            return PatchProposalWorkflowResult(run, PatchProposalStatus.CANCELLED, cancelled=True)
+
+        try:
+            staging = self._stager.stage(proposal)
+        except Exception:
+            staging = PatchStagingResult(
+                PatchStagingStatus.FAILED, reason=PatchFailure.STAGING_FAILED
+            )
+        cancelled = False
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            cancelled = True
+        if staging.status is PatchStagingStatus.STAGED:
+            status = PatchProposalStatus.STAGED
+        elif staging.status is PatchStagingStatus.PARTIAL:
+            status = PatchProposalStatus.PARTIAL
+        else:
+            status = PatchProposalStatus.STAGING_FAILED
+        diff: DiffPreview | None = None
+        failure_code = None if staging.reason is None else staging.reason.value
+        if staging.applied:
+            try:
+                diff = self._stager.generate_diff()
+            except Exception:
+                failure_code = PatchFailure.STAGING_FAILED.value
+        return PatchProposalWorkflowResult(
+            run,
+            status,
+            staging,
+            diff,
+            "untrusted_model_generated" if diff is not None else None,
+            failure_code,
+            cancelled,
+        )

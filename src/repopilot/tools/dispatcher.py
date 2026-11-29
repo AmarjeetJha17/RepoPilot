@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from threading import Event
+from uuid import UUID
 
 from pydantic import BaseModel
 
@@ -151,6 +152,15 @@ class ReadOnlyToolDispatcher:
     def run_id(self) -> str:
         """Trusted run identifier bound to every policy decision made by this dispatcher."""
         return self._authorization.run_id
+
+    def is_bound_to(self, manager: WorkspaceManager, handle: WorkspaceHandle, run_id: UUID) -> bool:
+        """Check exact run, manager, and handle identity before a proposal workflow starts."""
+        return (
+            self._manager is manager
+            and self._handle is handle
+            and self._authorization.run_id == str(run_id)
+            and self._authorization.workspace_identity == workspace_identity_for_handle(handle)
+        )
 
     def dispatch(self, call: ToolCall, *, cancellation: Event | None = None) -> ToolExecutionResult:
         """Execute one proposal, returning a content-minimized outcome on failure."""

@@ -37,12 +37,14 @@ from repopilot.providers.base import (
     TextResponse,
     ToolCallResponse,
 )
+from repopilot.sandbox.patches import PatchProposal
 from repopilot.tools import ToolRegistry, ToolRegistryError, ToolRegistryErrorCode
 from repopilot.tools.dispatcher import (
     ReadOnlyToolDispatcher,
     ToolExecutionResult,
     ToolExecutionStatus,
 )
+from repopilot.tools.proposals import PatchProposalArguments, create_patch_proposal_registry
 from repopilot.tools.readonly import readonly_tool_definitions
 
 MAX_MULTI_STEP_REQUESTS = 8
@@ -77,6 +79,7 @@ class MultiStepOutcome(StrEnum):
     LIMIT_EXCEEDED = "limit_exceeded"
     PROVIDER_ERROR = "provider_error"
     CANCELLED = "cancelled"
+    PATCH_PROPOSED = "patch_proposed"
 
 
 class MultiStepErrorCode(StrEnum):
@@ -193,6 +196,8 @@ class MultiStepRunResult:
     events: tuple[MultiStepEvent, ...]
     tool_results: tuple[ToolResult, ...]
     response_text: str | None = None
+    patch_proposal: PatchProposal | None = None
+    proposal_call_id: str | None = None
     error_code: MultiStepErrorCode | None = None
     budget_reason_code: BudgetReasonCode | None = None
     events_dropped: int = 0
@@ -216,6 +221,7 @@ class MultiStepAgentOrchestrator:
         provider: ModelProvider,
         registry: ToolRegistry,
         dispatcher: ReadOnlyToolDispatcher,
+        proposal_registry: ToolRegistry | None = None,
         clock: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] | None = None,
     ) -> None:
@@ -223,8 +229,20 @@ class MultiStepAgentOrchestrator:
         expected = tuple(item.name for item in expected_definitions)
         if registry.names != expected or registry.definitions != expected_definitions:
             raise ValueError("Multi-step orchestration requires the exact read-only registry.")
+        if proposal_registry is not None:
+            trusted_proposal_registry = create_patch_proposal_registry()
+            if (
+                proposal_registry.names != trusted_proposal_registry.names
+                or proposal_registry.definitions != trusted_proposal_registry.definitions
+            ):
+                raise ValueError("Multi-step orchestration accepts only the patch proposal schema.")
         self._provider = provider
         self._registry = registry
+        self._proposal_registry = proposal_registry
+        schemas = registry.export_schemas()
+        if proposal_registry is not None:
+            schemas.extend(proposal_registry.export_schemas())
+        self._schemas = tuple(schemas)
         self._dispatcher = dispatcher
         self._clock = clock or (lambda: datetime.now(UTC))
         self._monotonic = monotonic or time.monotonic
@@ -240,6 +258,8 @@ class MultiStepAgentOrchestrator:
             ModelMessage(ModelRole.USER, config.task),
         ]
         response_text: str | None = None
+        patch_proposal: PatchProposal | None = None
+        proposal_call_id: str | None = None
         continuation: object | None = None
         error_code: MultiStepErrorCode | None = None
         budget_reason: BudgetReasonCode | None = None
@@ -298,10 +318,14 @@ class MultiStepAgentOrchestrator:
             *,
             error: MultiStepErrorCode | None = None,
             budget_code: BudgetReasonCode | None = None,
+            proposal: PatchProposal | None = None,
+            proposal_call: str | None = None,
         ) -> MultiStepRunResult:
-            nonlocal error_code, budget_reason
+            nonlocal error_code, budget_reason, patch_proposal, proposal_call_id
             error_code = error
             budget_reason = budget_code
+            patch_proposal = proposal
+            proposal_call_id = proposal_call if proposal is not None else None
             move(status, reason)
             add_event(MultiStepEventType.RUN_TERMINATED, error=error, budget_code=budget_code)
             return MultiStepRunResult(
@@ -311,6 +335,8 @@ class MultiStepAgentOrchestrator:
                 events=tuple(events),
                 tool_results=tuple(tool_results),
                 response_text=response_text,
+                patch_proposal=patch_proposal,
+                proposal_call_id=proposal_call_id,
                 error_code=error_code,
                 budget_reason_code=budget_reason,
                 events_dropped=events_dropped,
@@ -346,7 +372,7 @@ class MultiStepAgentOrchestrator:
             except asyncio.CancelledError as error:
                 cancel(error)
             if (
-                _conversation_size(conversation, self._registry.export_schemas())
+                _conversation_size(conversation, list(self._schemas))
                 > config.max_conversation_bytes
             ):
                 return finish(
@@ -358,7 +384,7 @@ class MultiStepAgentOrchestrator:
             request = ModelRequest(
                 config.model,
                 tuple(conversation),
-                tuple(self._registry.export_schemas()),
+                self._schemas,
                 config.request_timeout_seconds,
                 run_id=config.run_id,
                 workspace_binding=getattr(self._dispatcher, "disclosure_binding", None),
@@ -465,6 +491,23 @@ class MultiStepAgentOrchestrator:
                     MultiStepErrorCode.INVALID_PROVIDER_RESPONSE.value,
                     error=MultiStepErrorCode.INVALID_PROVIDER_RESPONSE,
                 )
+            if isinstance(response, ToolCallResponse):
+                try:
+                    response_size = _tool_response_size(response)
+                except (RecursionError, TypeError, ValueError):
+                    return finish(
+                        MultiStepOutcome.PROVIDER_ERROR,
+                        RunStatus.FAILED,
+                        MultiStepErrorCode.INVALID_PROVIDER_RESPONSE.value,
+                        error=MultiStepErrorCode.INVALID_PROVIDER_RESPONSE,
+                    )
+                if response_size > MAX_RESPONSE_BYTES:
+                    return finish(
+                        MultiStepOutcome.LIMIT_EXCEEDED,
+                        RunStatus.PARTIAL,
+                        MultiStepErrorCode.RESPONSE_LIMIT.value,
+                        error=MultiStepErrorCode.RESPONSE_LIMIT,
+                    )
             if isinstance(response, TextResponse):
                 if len(response.text.encode("utf-8")) > MAX_RESPONSE_BYTES:
                     return finish(
@@ -522,6 +565,47 @@ class MultiStepAgentOrchestrator:
     ) -> tuple[ModelMessage, ...] | MultiStepRunResult:
         try:
             budget.record_tool_call_proposals(len(response.tool_calls))
+        except BudgetExceededError as error:
+            return finish(
+                MultiStepOutcome.LIMIT_EXCEEDED,
+                RunStatus.PARTIAL,
+                error.reason_code.value,
+                budget_code=error.reason_code,
+            )
+        if any(call.name == "propose_patch" for call in response.tool_calls):
+            if self._proposal_registry is None or len(response.tool_calls) != 1:
+                return finish(
+                    MultiStepOutcome.INVALID_TOOL_CALL,
+                    RunStatus.BLOCKED,
+                    MultiStepErrorCode.INVALID_TOOL_CALL.value,
+                    error=MultiStepErrorCode.INVALID_TOOL_CALL,
+                )
+            try:
+                validated_proposal = self._proposal_registry.validate_calls(response.tool_calls)
+                if _SAFE_CALL_ID.fullmatch(validated_proposal[0].call_id) is None:
+                    raise ToolRegistryError(ToolRegistryErrorCode.INVALID_CALL_ID)
+                arguments = validated_proposal[0].arguments
+                if not isinstance(arguments, PatchProposalArguments):
+                    raise ToolRegistryError(ToolRegistryErrorCode.INVALID_ARGUMENTS)
+                proposal = PatchProposal(
+                    schema_version=arguments.schema_version,
+                    replacements=arguments.replacements,
+                )
+            except (ToolRegistryError, TypeError, ValueError):
+                return finish(
+                    MultiStepOutcome.INVALID_TOOL_CALL,
+                    RunStatus.BLOCKED,
+                    MultiStepErrorCode.INVALID_TOOL_CALL.value,
+                    error=MultiStepErrorCode.INVALID_TOOL_CALL,
+                )
+            return finish(
+                MultiStepOutcome.PATCH_PROPOSED,
+                RunStatus.PARTIAL,
+                "patch_proposal_validated",
+                proposal=proposal,
+                proposal_call=validated_proposal[0].call_id,
+            )
+        try:
             validated = self._registry.validate_calls(response.tool_calls)
             if any(_SAFE_CALL_ID.fullmatch(call.call_id) is None for call in validated):
                 raise ToolRegistryError(ToolRegistryErrorCode.INVALID_CALL_ID)
@@ -684,6 +768,20 @@ def _conversation_size(messages: list[ModelMessage], schemas: list[dict[str, obj
             }
         )
     return len(_encode_feedback({"messages": serialized, "tools": schemas}).encode("utf-8"))
+
+
+def _tool_response_size(response: ToolCallResponse) -> int:
+    """Measure the complete untrusted call batch before schema validation or dispatch."""
+    return len(
+        _encode_feedback(
+            {
+                "tool_calls": [
+                    {"id": call.id, "name": call.name, "arguments": dict(call.arguments)}
+                    for call in response.tool_calls
+                ]
+            }
+        ).encode("utf-8")
+    )
 
 
 def _event_size(event: MultiStepEvent) -> int:

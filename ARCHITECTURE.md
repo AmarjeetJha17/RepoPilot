@@ -286,6 +286,20 @@ private schema inaccessible to providers; it does not connect to the agent loop 
 Bounded unified diffs are previews against manager-retained baseline bytes, not evidence of applying
 changes to a live repository.
 
+Phase 5.3 adds `tools/proposals.py` and `application/patch_proposals.py`. The optional
+`propose_patch` schema accepts exactly one complete replacement for an existing eligible file and
+is separate from the four read-only dispatcher tools. The multi-step agent validates the complete
+response batch and returns a typed `PatchProposal`; it never dispatches the proposal. The
+application workflow binds the dispatcher and stager to the same run, manager, handle, and
+workspace, checks the manager-retained baseline hash, and asks `PatchStager` to validate it.
+Results default to proposal-only. Trusted configuration may explicitly enable one call to the
+existing stager, which reauthorizes and preflights before writing to the owned staging copy. Phase
+5.3 limits model proposals to one file, so multi-file partial staging is not supported by this
+model boundary; existing `PatchStager` semantics remain best-effort for its general API. A staged
+result and untrusted bounded diff are not test or correctness evidence. No model-callable staging
+tool, source writer, Docker execution, or repair loop is added. See
+[the proposal protocol](docs/patch-proposals.md).
+
 Phase 4.6 adds security/approval.py for canonical, exact-action manifests and an instance-local
 one-time receipt ledger. application/patch_approval.py validates the manager-owned staged patch,
 rechecks source hashes using Linux descriptor-relative no-follow reads, reevaluates the live-write

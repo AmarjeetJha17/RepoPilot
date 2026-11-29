@@ -97,6 +97,16 @@ execution, and model text's inability to change fixture patch bytes. Ubuntu CI i
 explicitly; native Windows skips do not count as Linux verification. Docker execution is opt-in and
 its fake-backend tests do not verify real container isolation.
 
+Phase 5.3 proposal tests cover strict schema validation, response-batch atomic rejection, bounded
+provider output, proposal-only defaults, manager/run/workspace binding, baseline hash checks,
+staging outcomes, and OpenAI stored-session tool-schema and one-turn termination. The offline
+`tests/integration/test_patch_proposal_demo.py` and `scripts/demo_patch_proposal.py` use a synthetic
+repository and deterministic mock response; the Linux run asserts that model-supplied bytes reach
+`PatchStager`, staged and proposal hashes match, and the original source hash stays unchanged. No
+paid API, Docker, source application, or independent coding-task verification is involved. Linux
+workspace behavior must be verified under Ubuntu/WSL; native Windows skips do not count as Linux
+security evidence. See [the protocol and limitations](docs/patch-proposals.md).
+
 ## 4. Test conventions
 - Use **pytest** fixtures, parametrization, and named assertions.
 - Test behavior, errors, and state invariants—not implementation-specific prompt wording.

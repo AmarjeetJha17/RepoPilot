@@ -76,8 +76,10 @@ uses the policy-enforced dispatcher for the four bounded read-only repository
 tools. Write, Git-mutation, persistence, and evaluation execution are not
 implemented yet. Phase 4.4 adds a bounded safe patch proposal/staging API for
 existing UTF-8 files in an owned staging workspace. It does not apply patches to
-the source repository, execute replacement content, or connect patch staging to
-the agent loop.
+the source repository or execute replacement content. Phase 5.3 adds a separate
+model-generated one-file proposal workflow with trusted opt-in staging in the
+manager-owned workspace; staging defaults off. It never applies changes to the
+source repository or runs an automated repair loop.
 Use Linux or WSL2 for workspace preparation and the stored-response probe below.
 The OpenAI adapter has not been tested against a live API invocation. Phase 4.5 adds a policy-gated
 Docker runner for fixed Python syntax and pytest checks. It is not connected to the agent loop or
@@ -245,3 +247,22 @@ See [the controlled Linux workflow](docs/docker-verification.md) for image revie
 read-only readiness diagnostics and the explicit synthetic smoke command. Real
 Docker verification is NOT_RUN in the Windows development session; ordinary CI
 passes only offline contracts. No approved image digest is shipped.
+
+## Model-generated patch proposal demonstration
+
+On Linux or WSL2, run the deterministic synthetic proposal workflow:
+
+```bash
+uv run python scripts/demo_patch_proposal.py
+```
+
+The mock model reads a generated Python file and supplies a complete replacement
+through the strict `propose_patch` function schema. RepoPilot validates the
+replacement against the source hash and existing patch limits. Staging is a
+trusted application decision and defaults to proposal-only; this demonstration
+explicitly enables the existing staged-write capability. It changes only the
+manager-owned staging copy, returns a bounded diff labeled as untrusted model
+content, and checks that the source hash is unchanged. It does not run Docker,
+contact a provider, apply to the source repository, or independently verify the
+code. See [the patch proposal protocol](docs/patch-proposals.md) for the exact
+format and limitations.
