@@ -219,6 +219,18 @@ def test_cancellation_before_stage_does_not_write() -> None:
     assert stager.stage_calls == 0
 
 
+def test_trusted_generated_patch_byte_cap_is_checked_before_staging() -> None:
+    workflow, _dispatcher, stager, config = _workflow()
+
+    result = asyncio.run(
+        workflow.run(config, allow_staged_writes=True, max_generated_patch_bytes=4)
+    )
+
+    assert result.status is PatchProposalStatus.INVALID_PROPOSAL
+    assert result.failure_code == PatchFailure.LIMIT_EXCEEDED.value
+    assert stager.stage_calls == 0
+
+
 def test_denied_stage_and_truncated_diff_are_reported() -> None:
     denied = PatchStagingResult(PatchStagingStatus.FAILED, reason=PatchFailure.POLICY_DENIED)
     workflow, _dispatcher, _stager, config = _workflow(stager=_Stager(staging=denied))

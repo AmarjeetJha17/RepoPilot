@@ -79,11 +79,23 @@ existing UTF-8 files in an owned staging workspace. It does not apply patches to
 the source repository or execute replacement content. Phase 5.3 adds a separate
 model-generated one-file proposal workflow with trusted opt-in staging in the
 manager-owned workspace; staging defaults off. It never applies changes to the
-source repository or runs an automated repair loop.
+source repository. Phase 5.4 adds a separate opt-in bounded verification and
+repair workflow for one staged file. It uses fixed Python syntax and trusted
+pytest targets in the existing sandbox, allows up to two current-hash repairs,
+and reports `verified_checks_passed` only with complete real-container evidence.
+The offline fake-backend demo reports simulated passes as `staged_not_verified`.
+External repair feedback needs a separate per-run disclosure grant. No workflow
+applies staged changes to the source repository.
+
+Run the offline repair demonstration with `uv run python scripts/demo_repair_loop.py`.
+An optional real rootless Docker probe accepts an explicitly reviewed local image
+digest using `--image registry/repository@sha256:<digest>`; unavailable Docker
+prerequisites are reported as `NOT_RUN`, and the script never pulls images.
 Use Linux or WSL2 for workspace preparation and the stored-response probe below.
 The OpenAI adapter has not been tested against a live API invocation. Phase 4.5 adds a policy-gated
-Docker runner for fixed Python syntax and pytest checks. It is not connected to the agent loop or
-CLI. The concrete Docker backend requires Linux, a local isolated daemon, and an operator-provided
+Docker runner for fixed Python syntax and pytest checks. Phase 5.4 connects it to
+the trusted application-level repair workflow; the interactive coding CLI still
+does not invoke that workflow. The concrete Docker backend requires Linux, a local isolated daemon, and an operator-provided
 digest-pinned image that already contains the required dependencies; the backend also requires a
 rootless daemon socket owned by the staging user. Real Docker isolation has not
 been verified by fake-backend tests.

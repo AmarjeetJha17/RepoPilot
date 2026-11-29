@@ -122,3 +122,29 @@ Use these controlled-host commands manually after reviewing the checked-out code
 do not run this harness against untrusted PR code with privileged runner credentials.
 Windows runs offline tests; verify Linux/WSL and rootless Docker availability
 separately. No system settings are changed by this project.
+
+## Phase 5.4 repair-loop probe
+
+The repair workflow has its own optional synthetic end-to-end probe. The offline
+default uses `MockModelProvider` and a fake backend, reports simulated checks,
+and cannot produce `verified_checks_passed`. To use real Docker with a reviewed
+local image digest, run:
+
+```bash
+uv run python scripts/demo_repair_loop.py --image "$APPROVED_IMAGE" --docker-context "$DOCKER_CONTEXT_NAME" --json
+```
+
+The script performs the read-only readiness check before creating any
+container. If the host, context, daemon or image is not ready, it returns
+`docker_probe: NOT_RUN`; it never pulls an image. When ready, it runs the
+synthetic initial failure and current-hash repair through two sequential fixed
+checks for each candidate. A `verified_checks_passed` result requires the
+concrete Docker backend, both matching workspace snapshots, zero exits,
+untruncated output, expected image digest, inspected isolation, started
+execution and successful cleanup. This establishes those checks passed in the
+configured container, not that arbitrary task requirements are satisfied.
+
+The optional pytest probe is enabled only when `REPOPILOT_REPAIR_IMAGE` names a
+reviewed local digest; `REPOPILOT_DOCKER_CONTEXT` may be `default` or `rootless`.
+It is skipped when no image is supplied or readiness is unavailable. It does
+not require OpenAI credentials and makes no provider API request.
