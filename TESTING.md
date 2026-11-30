@@ -252,3 +252,24 @@ Without an image it is skipped; when readiness is absent it reports the test as
 skipped with a safe `NOT_RUN` reason. A passing real probe requires both fixed
 checks to have complete Docker evidence. Routine checks make no model API calls
 and do not pull an image.
+
+## Phase 5.5 evaluation framework
+
+`tests/unit/test_evaluation_manifest.py` validates strict manifests, artifact
+digests, path boundaries, and the ten-case suite. Metric/report tests assert
+explicit denominators, null empty populations, and safe serialization.
+`tests/unit/test_evaluation_runner.py` covers static validation, explicit
+`live_model_not_run`, non-scoring fake-backend simulation, and the distinction
+between complete test failures and incomplete infrastructure evidence.
+`tests/security/test_evaluation_boundaries.py` covers manager-captured
+candidate integrity and rejects forged snapshots before sandbox setup.
+
+The Linux integration/security suites use synthetic workspaces and fixed
+commands; no actual Docker daemon, network, paid provider request, or source
+repository patch application runs in ordinary tests. A manually provisioned,
+digest-pinned local image can be used with
+`uv run python scripts/run_evaluation.py --mode real_docker_synthetic`; this
+probe is separate from routine suites and must never pull an image. Evaluator
+private oracles are supplied from outside the checkout and copied only into
+disposable oracle-scoring workspaces. Reports must not retain test output or hidden
+assertion details.

@@ -62,6 +62,14 @@ def test_repair_loop_is_disabled_by_default_and_caps_repairs() -> None:
         RepairLoopConfig(max_repair_attempts=3)
 
 
+@pytest.mark.parametrize("paths", [("../src/target.py",), ("src/a.py", "src/b.py"), ()])
+def test_modification_allowlist_is_normalized_single_file_and_unique(
+    paths: tuple[str, ...],
+) -> None:
+    with pytest.raises(ValueError):
+        RepairLoopConfig(allowed_modification_paths=paths)
+
+
 @pytest.mark.parametrize(
     "path", ["tests/../src/test.py", "tests//bad.py", "tests/a:b.py", "tests/./test.py"]
 )

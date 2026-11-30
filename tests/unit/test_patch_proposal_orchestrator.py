@@ -199,6 +199,22 @@ def test_stale_proposal_hash_fails_before_staging() -> None:
     assert stager.stage_calls == 0
 
 
+def test_trusted_modification_allowlist_rejects_unlisted_proposal_before_staging() -> None:
+    workflow, _dispatcher, stager, config = _workflow()
+
+    result = asyncio.run(
+        workflow.run(
+            config,
+            allow_staged_writes=True,
+            allowed_paths=("src/other.py",),
+        )
+    )
+
+    assert result.status is PatchProposalStatus.INVALID_PROPOSAL
+    assert result.failure_code == PatchFailure.PATH_NOT_ELIGIBLE.value
+    assert stager.stage_calls == 0
+
+
 def test_invalid_workspace_validation_fails_before_staging() -> None:
     workflow, _dispatcher, stager, config = _workflow(stager=_Stager(valid=False))
 
