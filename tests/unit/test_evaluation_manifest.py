@@ -169,6 +169,31 @@ def test_initial_suite_contains_ten_distinct_versioned_cases() -> None:
         assert not (fixture / "tests" / "oracle_private").exists()
 
 
+def test_replacement_suite_is_distinct_and_has_no_private_manifest_fields() -> None:
+    repository = Path(__file__).resolve().parents[2]
+    suite_root = repository / "benchmarks" / "suites" / "python-maintenance-heldout-v2"
+    suite = load_manifest(
+        suite_root / "manifest.json",
+        benchmark_root=suite_root / "fixtures",
+    )
+
+    assert suite.manifest.suite_id == "python-maintenance-heldout-v2"
+    assert suite.manifest.suite_version == "2.0.0"
+    assert len(suite.manifest.cases) == 10
+    assert {case.id for case in suite.manifest.cases} == {
+        f"case-{number}" for number in range(101, 111)
+    }
+    manifest = (suite_root / "manifest.json").read_text(encoding="utf-8")
+    assert not any(
+        marker in manifest
+        for marker in ("oracle_refs", "reference_solution", "scripted_candidate", "oracle_sha256")
+    )
+    assert all(
+        len(case.allowed_modification_paths) == 1 and case.agent_view().case_id == case.id
+        for case in suite.manifest.cases
+    )
+
+
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [

@@ -43,6 +43,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--randomize-order", action="store_true")
     parser.add_argument(
+        "--suite-root",
+        type=Path,
+        help="Public suite directory containing manifest.json and fixtures/.",
+    )
+    parser.add_argument(
         "--image",
         help="Pre-provisioned local image@sha256 digest for real Docker mode; never pulled.",
     )
@@ -58,9 +63,14 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _suite_root(repository: Path, configured: Path | None) -> Path:
+    root = configured or (repository / "benchmarks" / "suites" / "python-maintenance-v1")
+    return root.resolve(strict=True)
+
+
 def _run(args: argparse.Namespace) -> str:
     repository = Path(__file__).resolve().parents[1]
-    suite_root = repository / "benchmarks" / "suites" / "python-maintenance-v1"
+    suite_root = _suite_root(repository, args.suite_root)
     suite = load_manifest(
         suite_root / "manifest.json",
         benchmark_root=suite_root / "fixtures",

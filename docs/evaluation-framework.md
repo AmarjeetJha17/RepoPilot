@@ -40,6 +40,15 @@ select cases, `--repetitions N` to repeat each selected baseline, and
 `--seed N --randomize-order` for a reproducible shuffled order. A seed does not
 alter scripted model decisions.
 
+The evaluator defaults to the public development suite. A separately versioned
+replacement suite can be selected with `--suite-root <public-suite-directory>`;
+that directory contains its own `manifest.json` and `fixtures/`. The private
+manifest must match that selected suite's ID, version, and complete case set.
+Keep public development runs, scripted acceptance runs, and private held-out
+evaluation results as separate populations. A scripted candidate passing a
+real Docker oracle is not evidence of autonomous model performance. A live
+model result is `live_model_not_run` unless a provider run was actually made.
+
 ## Fixture and private-oracle boundaries
 
 Each case has one immutable public fixture below
