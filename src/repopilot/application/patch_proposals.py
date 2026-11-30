@@ -97,6 +97,7 @@ class PatchProposalOrchestrator:
         allow_staged_writes: bool = False,
         max_generated_patch_bytes: int | None = None,
         max_changed_lines: int | None = None,
+        allowed_paths: tuple[str, ...] | None = None,
     ) -> PatchProposalWorkflowResult:
         """Validate a proposed replacement and stage it only after trusted opt-in."""
         if not isinstance(allow_staged_writes, bool):
@@ -112,6 +113,22 @@ class PatchProposalOrchestrator:
             type(max_changed_lines) is not int or not 1 <= max_changed_lines <= 20_000
         ):
             raise ValueError("Changed-line limit is outside trusted application limits.")
+        if allowed_paths is not None and (
+            not isinstance(allowed_paths, tuple)
+            or not allowed_paths
+            or len(allowed_paths) != len(set(allowed_paths))
+            or any(
+                not isinstance(path, str)
+                or not path.startswith("src/")
+                or not path.endswith(".py")
+                or "\\" in path
+                or ":" in path
+                or "\x00" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+                for path in allowed_paths
+            )
+        ):
+            raise ValueError("Modification allowlist must contain normalized src Python paths.")
         if not self._dispatcher.is_bound_to(
             self._manager, self._handle, config.run_id
         ) or not self._stager.is_bound_to_run(self._manager, self._handle, str(config.run_id)):
@@ -138,6 +155,16 @@ class PatchProposalOrchestrator:
                 PatchStagingResult(PatchStagingStatus.FAILED, reason=PatchFailure.SOURCE_CHANGED),
                 failure_code=PatchFailure.SOURCE_CHANGED.value,
             )
+        if allowed_paths is not None and any(
+            replacement.path not in allowed_paths for replacement in proposal.replacements
+        ):
+            reason = PatchFailure.PATH_NOT_ELIGIBLE
+            return PatchProposalWorkflowResult(
+                run,
+                PatchProposalStatus.INVALID_PROPOSAL,
+                PatchStagingResult(PatchStagingStatus.FAILED, reason=reason),
+                failure_code=reason.value,
+            )
         validation = self._stager.validate_proposal(proposal)
         if validation.valid and max_generated_patch_bytes is not None:
             replacement_bytes = len(proposal.replacements[0].content.encode("utf-8"))
@@ -158,11 +185,10 @@ class PatchProposalOrchestrator:
                 validation = type(validation)(False, PatchFailure.LIMIT_EXCEEDED)
         if not isinstance(validation, PatchValidationResult) or not validation.valid:
             reason = (
-                validation.reason
+                validation.reason or PatchFailure.INVALID_PROPOSAL
                 if isinstance(validation, PatchValidationResult)
                 else PatchFailure.INVALID_PROPOSAL
             )
-            reason = reason or PatchFailure.INVALID_PROPOSAL
             return PatchProposalWorkflowResult(
                 run,
                 PatchProposalStatus.INVALID_PROPOSAL,

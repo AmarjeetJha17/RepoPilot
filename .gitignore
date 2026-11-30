@@ -40,6 +40,9 @@ htmlcov/
 logs/
 .repopilot/
 
+# Held-out benchmark data must be supplied outside the public checkout.
+/benchmarks/private/
+
 # Credentials and private configuration
 .aws/
 .kube/

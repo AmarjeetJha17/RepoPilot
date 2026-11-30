@@ -73,8 +73,7 @@ indexing, and deterministic context selection over that staged copy. The
 original single-decision orchestrator validates and authorizes proposals but does
 not execute them. Phase 4.7 adds a separate opt-in multi-step orchestrator that
 uses the policy-enforced dispatcher for the four bounded read-only repository
-tools. Write, Git-mutation, persistence, and evaluation execution are not
-implemented yet. Phase 4.4 adds a bounded safe patch proposal/staging API for
+tools. Git mutation and persistence are not implemented. Phase 4.4 adds a bounded safe patch proposal/staging API for
 existing UTF-8 files in an owned staging workspace. It does not apply patches to
 the source repository or execute replacement content. Phase 5.3 adds a separate
 model-generated one-file proposal workflow with trusted opt-in staging in the
@@ -86,6 +85,16 @@ and reports `verified_checks_passed` only with complete real-container evidence.
 The offline fake-backend demo reports simulated passes as `staged_not_verified`.
 External repair feedback needs a separate per-run disclosure grant. No workflow
 applies staged changes to the source repository.
+
+Phase 5.5 adds a versioned ten-case synthetic evaluation suite with separate
+private task/regression oracles, explicit static/simulated/real-Docker/live-not-run
+modes, reproducibility metadata, and denominator-aware metrics. Run
+`uv run python scripts/run_evaluation.py --mode static` to validate the suite,
+or use `--mode offline_simulated` for the non-scoring fake-backend loop. Real
+Docker evaluation is a separate opt-in requiring a local pre-provisioned,
+digest-pinned image; it never pulls an image. Live-model evaluation is not run
+and makes no provider request in this phase. See
+[`docs/evaluation-framework.md`](docs/evaluation-framework.md).
 
 Run the offline repair demonstration with `uv run python scripts/demo_repair_loop.py`.
 An optional real rootless Docker probe accepts an explicitly reviewed local image

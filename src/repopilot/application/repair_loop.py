@@ -82,6 +82,7 @@ class RepairLoopConfig:
     max_events: int = 32
     max_event_bytes: int = _MAX_EVENT_BYTES
     test_paths: tuple[str, ...] = ()
+    allowed_modification_paths: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         for name in ("allow_staged_writes", "verification_enabled", "repair_enabled"):
@@ -118,6 +119,29 @@ class RepairLoopConfig:
             raise ValueError("Test targets must be normalized relative Python files below tests/.")
         if len(set(self.test_paths)) != len(self.test_paths):
             raise ValueError("Test targets must be unique.")
+        if self.allowed_modification_paths is not None and (
+            not isinstance(self.allowed_modification_paths, tuple)
+            or len(self.allowed_modification_paths) != 1
+            or any(
+                not isinstance(path, str)
+                or not path.startswith("src/")
+                or not path.endswith(".py")
+                or "\\" in path
+                or ":" in path
+                or "\x00" in path
+                or any(part in {"", ".", ".."} for part in path.split("/"))
+                for path in self.allowed_modification_paths
+            )
+        ):
+            raise ValueError("The repair loop allowlist must name one normalized src Python file.")
+        if self.allowed_modification_paths and any(
+            allowed == test_path
+            or allowed.startswith(test_path + "/")
+            or test_path.startswith(allowed + "/")
+            for allowed in self.allowed_modification_paths
+            for test_path in self.test_paths
+        ):
+            raise ValueError("Modification paths cannot overlap trusted test targets.")
 
     @property
     def max_candidates(self) -> int:
@@ -283,6 +307,7 @@ class RepairLoopResult:
     events: tuple[RepairEvent, ...] = ()
     events_dropped: int = 0
     failure_category: RepairFailureCategory | None = None
+    patch_proposals_submitted: int = 0
 
 
 def verification_evidence_complete(
@@ -364,7 +389,7 @@ class RepairLoopOrchestrator:
         model = config.model
         events: list[RepairEvent] = []
         attempts: list[RepairAttemptRecord] = []
-        checks_count = requests = tools = 0
+        checks_count = requests = tools = patch_proposals = 0
         initial_status: PatchProposalStatus | None = None
         diff: DiffPreview | None = None
         changed_paths: tuple[str, ...] = ()
@@ -433,6 +458,7 @@ class RepairLoopOrchestrator:
                 events=tuple(events),
                 events_dropped=events_dropped,
                 failure_category=_failure_category(outcome, reason),
+                patch_proposals_submitted=patch_proposals,
             )
 
         if not (limits.allow_staged_writes and limits.verification_enabled):
@@ -480,6 +506,16 @@ class RepairLoopOrchestrator:
             event(final_state, 0, reason)
             return result()
         baseline_hashes = {item.path: item.sha256 for item in self._handle.baseline.files}
+        if limits.allowed_modification_paths is not None and any(
+            path not in baseline_hashes for path in limits.allowed_modification_paths
+        ):
+            reason, outcome, final_state = (
+                "modification_path_not_in_baseline",
+                RepairOutcome.BLOCKED,
+                RepairState.BLOCKED,
+            )
+            event(final_state, 0, reason)
+            return result()
         try:
             integrity = self._stager.compare_to_baseline()
         except Exception:
@@ -549,6 +585,7 @@ class RepairLoopOrchestrator:
                     allow_staged_writes=True,
                     max_generated_patch_bytes=limits.max_generated_patch_bytes,
                     max_changed_lines=limits.max_changed_lines,
+                    allowed_paths=limits.allowed_modification_paths,
                 ),
                 cancellation,
                 max_wait_seconds=max(
@@ -572,6 +609,7 @@ class RepairLoopOrchestrator:
             event(final_state, 0, reason)
             return result()
         initial_status = proposed.status
+        patch_proposals = int(proposed.run.patch_proposal is not None)
         if proposed.status is PatchProposalStatus.STAGED:
             candidate_count = 1
         requests = proposed.run.budget_snapshot.model_requests
@@ -1083,6 +1121,7 @@ class RepairLoopOrchestrator:
                 event(final_state, repair_count, reason)
                 return result()
             repair_call_ids.add(call.id)
+            patch_proposals += 1
             try:
                 validated = create_patch_proposal_registry().validate_calls((call,))
                 args = validated[0].arguments

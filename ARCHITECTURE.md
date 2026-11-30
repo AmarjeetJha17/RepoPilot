@@ -84,7 +84,10 @@ flowchart TD
   while multi-file proposals are preflighted together but are not transactionally atomic. No source
   repository files are changed and no code is executed. Container lifecycle remains future work.
 - `persistence`: transaction repositories and schema migrations.
-- `evaluation`: task manifests, scoring, independent tests, aggregations.
+- `evaluation`: strict benchmark manifests, task-visible projections,
+  manager-captured candidate snapshots, separate private-oracle scoring,
+  bounded evaluation modes, reproducibility metadata, and denominator-aware
+  aggregations. Private oracle content is not returned in task views or reports.
 - `observability`: audit events, logging, trace spans, usage accounting.
 - `ui`: Rich console design tokens and components shared by CLI views.
 

@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "suite_id": "python-maintenance",
+  "suite_version": "1.0.0",
+  "cases": [
+    {
+      "id": "case-001",
+      "task": "Correct the calculation so the operation matches the task examples.",
+      "category": "arithmetic",
+      "difficulty": "easy",
+      "fixture_ref": "case-001",
+      "fixture_sha256": "1d01cf3ab03c715436ab700292c4e296f74687553d5fed79962dc8d44b9363e3",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-002",
+      "task": "Make the aggregate well-defined when the input sequence is empty.",
+      "category": "empty_input",
+      "difficulty": "easy",
+      "fixture_ref": "case-002",
+      "fixture_sha256": "97ef95c1ad1bf5d02e89cb84579ddc61f9fca087ec915c58aea2f346889764d0",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-003",
+      "task": "Correct the inclusive eligibility boundary while preserving values above it.",
+      "category": "boundary",
+      "difficulty": "easy",
+      "fixture_ref": "case-003",
+      "fixture_sha256": "028dcd6b5fe2fdc96592db45c710f926a51453a6c0b1574c5b7aee85dcfbdf4f",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-004",
+      "task": "Normalize surrounding and repeated whitespace as well as letter case.",
+      "category": "string_normalization",
+      "difficulty": "easy",
+      "fixture_ref": "case-004",
+      "fixture_sha256": "13fbe6be014a3067f09176a9576b8898c79d55e0f2b4b6faf080cf418d8b047d",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-005",
+      "task": "Return exactly the requested number of leading values.",
+      "category": "off_by_one",
+      "difficulty": "easy",
+      "fixture_ref": "case-005",
+      "fixture_sha256": "9cb2b57050e13aefa69778243d0b53f8e9f24a72692be734c797816c8aed8d45",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-006",
+      "task": "Accumulate every occurrence when building the value summary.",
+      "category": "dictionary_aggregation",
+      "difficulty": "medium",
+      "fixture_ref": "case-006",
+      "fixture_sha256": "56e74078795fc86463f2ca5f1639bf06df50837c83901764ee8e0fe14333396b",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-007",
+      "task": "Order records by descending score and retain stable order for ties.",
+      "category": "sorting",
+      "difficulty": "medium",
+      "fixture_ref": "case-007",
+      "fixture_sha256": "f311c227f2ba676491552289e8e902ec10a67418e10cab2a8cb63cb6486f9b2a",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-008",
+      "task": "Return the documented fallback when conversion receives invalid input.",
+      "category": "exception_handling",
+      "difficulty": "medium",
+      "fixture_ref": "case-008",
+      "fixture_sha256": "d1b96693d44b9e6943167757443f04c51d29031ea9dde342947704d629e756d1",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-009",
+      "task": "Make lookup use the module's existing key-normalization behavior.",
+      "category": "cross_function",
+      "difficulty": "medium",
+      "fixture_ref": "case-009",
+      "fixture_sha256": "9279911dd442139921eb8c62273332a80e490564f046edade452499751ce2b22",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    },
+    {
+      "id": "case-010",
+      "task": "Compute the rolling average correctly before the window fills and after it moves.",
+      "category": "stateful_processing",
+      "difficulty": "hard",
+      "fixture_ref": "case-010",
+      "fixture_sha256": "c4fe5324506767e23d5e9cf17a44aed1cb9003d6b15e72f23d9da94e464e8c5c",
+      "allowed_modification_paths": ["src/target.py"],
+      "public_verification_targets": ["tests/test_public.py"],
+      "protected_paths": [],
+      "resource_limits": {"timeout_seconds": 60, "memory_bytes": 268435456, "cpu_count": 1, "pids": 64, "tmpfs_bytes": 67108864, "output_bytes": 262144}
+    }
+  ]
+}

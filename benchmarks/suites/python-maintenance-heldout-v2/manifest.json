@@ -1,0 +1,237 @@
+{
+  "schema_version": 1,
+  "suite_id": "python-maintenance-heldout-v2",
+  "suite_version": "2.0.0",
+  "cases": [
+    {
+      "id": "case-101",
+      "task": "Update normalize_label to trim surrounding whitespace and replace each internal run of whitespace with one space while preserving letter case.",
+      "category": "string_normalization",
+      "difficulty": "easy",
+      "fixture_ref": "case-101",
+      "fixture_sha256": "b1d4fdfda31cecb350007e079fc7279d842f7f0f8c33392e04b1f14724ec2ea6",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-102",
+      "task": "Update ranges_overlap for half-open numeric ranges: a shared endpoint is not an overlap, and empty ranges overlap nothing.",
+      "category": "boundary",
+      "difficulty": "medium",
+      "fixture_ref": "case-102",
+      "fixture_sha256": "aa2d9f27eee11b919163f4f3aa111e2039b7315ccc800bcc4c089f95a1efc0e2",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-103",
+      "task": "Update mean_value to return 0.0 for an empty sequence and the arithmetic mean otherwise.",
+      "category": "empty_input",
+      "difficulty": "easy",
+      "fixture_ref": "case-103",
+      "fixture_sha256": "0d967c30c004b7217be81b8f4996eb9958b1c4d15e1ba84d5cd3f0a7f4f86e20",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-104",
+      "task": "Update page_count to return the number of fixed-size pages needed for nonnegative item counts and a positive page size, rounding partial pages up.",
+      "category": "off_by_one",
+      "difficulty": "easy",
+      "fixture_ref": "case-104",
+      "fixture_sha256": "73b4cfa17b79bfe1fe45331d535be26ccbc698708fa3c9f3cd99a2c8a3719edd",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-105",
+      "task": "Update sum_by_code to add amounts for repeated codes and return a mapping with one total per code.",
+      "category": "dictionary_aggregation",
+      "difficulty": "medium",
+      "fixture_ref": "case-105",
+      "fixture_sha256": "a729829a67d427566b047be29dda25c377cf5afcbe961bc559f772386e07fb15",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-106",
+      "task": "Update top_labels to return up to limit labels ordered by score descending, retaining input order when scores tie; a nonpositive limit returns an empty list.",
+      "category": "sorting",
+      "difficulty": "medium",
+      "fixture_ref": "case-106",
+      "fixture_sha256": "93c868f94bd16e34a686aa8d4bff255ee92ea7d93f22378c177c8562e3787cd7",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-107",
+      "task": "Update retry_limit so None or a whitespace-only string selects the default 3; other values must parse as a nonnegative integer, and invalid or negative values raise ValueError.",
+      "category": "exception_handling",
+      "difficulty": "medium",
+      "fixture_ref": "case-107",
+      "fixture_sha256": "e8f41f599040962e3dab9dd06a817d098d433a62fe4bd6d0273166aa0e97f3dd",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-108",
+      "task": "Update summarize_batch to use the provided count_values and sum_values helpers and return count, total, and mean; an empty batch has mean 0.0.",
+      "category": "cross_function",
+      "difficulty": "medium",
+      "fixture_ref": "case-108",
+      "fixture_sha256": "5f75a2426fb9e8a8030f81658d5254b8f7352bfd30eedbc0ce73a567d6daf387",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-109",
+      "task": "Update apply_deltas to process signed changes in order and return every running total, starting at zero.",
+      "category": "stateful_processing",
+      "difficulty": "medium",
+      "fixture_ref": "case-109",
+      "fixture_sha256": "9cc68e0245f61e842f205b822eaf200f5c79c85b33afd4f216863678c7643222",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    },
+    {
+      "id": "case-110",
+      "task": "Update decimal_to_cents to parse decimal text exactly and round to the nearest cent with ties rounded away from zero.",
+      "category": "arithmetic",
+      "difficulty": "medium",
+      "fixture_ref": "case-110",
+      "fixture_sha256": "a3e98c39717b4516d074744ecd17d090a55ea651659a207754ea5007a655509c",
+      "allowed_modification_paths": [
+        "src/target.py"
+      ],
+      "public_verification_targets": [
+        "tests/test_public.py"
+      ],
+      "protected_paths": [],
+      "resource_limits": {
+        "timeout_seconds": 30,
+        "memory_bytes": 268435456,
+        "cpu_count": 1,
+        "pids": 64,
+        "tmpfs_bytes": 67108864,
+        "output_bytes": 262144
+      }
+    }
+  ]
+}
