@@ -10,6 +10,9 @@ import secrets
 import stat
 import sys
 import tempfile
+from _thread import RLock
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fnmatch import fnmatchcase
@@ -331,6 +334,7 @@ class _OwnedWorkspace:
     root_identity: tuple[int, int]
     baseline_contents: dict[str, bytes]
     cleanup_state: WorkspaceCleanupState = WorkspaceCleanupState.ACTIVE
+    operation_lock: RLock = field(default_factory=RLock, repr=False)
 
 
 class WorkspaceManager:
@@ -494,28 +498,38 @@ class WorkspaceManager:
         changes.sort(key=lambda item: (item.path, item.kind.value))
         return IntegrityReport(tuple(changes), totals[0], totals[1])
 
+    @contextmanager
+    def synchronized(self, handle: WorkspaceHandle) -> Iterator[None]:
+        """Serialize cooperating operations on one manager-owned workspace in this process."""
+        owned = self._owned(handle)
+        with owned.operation_lock:
+            if owned.cleanup_state is not WorkspaceCleanupState.ACTIVE:
+                raise WorkspaceError(WorkspaceErrorCode.OWNERSHIP_MISMATCH)
+            yield
+
     def cleanup(self, handle: WorkspaceHandle) -> WorkspaceCleanupState:
         """Remove only the exact workspace registered by this manager; safe to repeat."""
         owned = self._owned(handle)
-        if owned.cleanup_state is WorkspaceCleanupState.CLEANED:
-            return WorkspaceCleanupState.CLEANED
-        try:
-            _remove_owned_directory(
-                owned.parent_fd,
-                owned.directory_name,
-                owned.root_fd,
-                owned.root_identity,
-                owned.handle.staging_root,
-            )
-        except OSError as error:
-            owned.cleanup_state = WorkspaceCleanupState.FAILED
+        with owned.operation_lock:
+            if owned.cleanup_state is WorkspaceCleanupState.CLEANED:
+                return WorkspaceCleanupState.CLEANED
+            try:
+                _remove_owned_directory(
+                    owned.parent_fd,
+                    owned.directory_name,
+                    owned.root_fd,
+                    owned.root_identity,
+                    owned.handle.staging_root,
+                )
+            except OSError as error:
+                owned.cleanup_state = WorkspaceCleanupState.FAILED
+                owned.baseline_contents.clear()
+                raise WorkspaceError(WorkspaceErrorCode.CLEANUP_FAILED) from error
+            os.close(owned.root_fd)
+            os.close(owned.parent_fd)
             owned.baseline_contents.clear()
-            raise WorkspaceError(WorkspaceErrorCode.CLEANUP_FAILED) from error
-        os.close(owned.root_fd)
-        os.close(owned.parent_fd)
-        owned.baseline_contents.clear()
-        owned.cleanup_state = WorkspaceCleanupState.CLEANED
-        return owned.cleanup_state
+            owned.cleanup_state = WorkspaceCleanupState.CLEANED
+            return owned.cleanup_state
 
     def cleanup_state(self, handle: WorkspaceHandle) -> WorkspaceCleanupState:
         """Return the manager's recorded lifecycle state for its exact handle."""

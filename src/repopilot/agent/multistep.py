@@ -32,9 +32,11 @@ from repopilot.providers.base import (
     ModelRequest,
     ModelRole,
     ProviderErrorCode,
+    ProviderFailureCode,
     ProviderIncompleteError,
     ScopedContinuation,
     TextResponse,
+    ToolCallFailureCode,
     ToolCallResponse,
 )
 from repopilot.sandbox.patches import PatchProposal
@@ -199,6 +201,7 @@ class MultiStepRunResult:
     patch_proposal: PatchProposal | None = None
     proposal_call_id: str | None = None
     error_code: MultiStepErrorCode | None = None
+    provider_failure_stage: str | None = None
     budget_reason_code: BudgetReasonCode | None = None
     events_dropped: int = 0
     event_bytes: int = 0
@@ -320,6 +323,7 @@ class MultiStepAgentOrchestrator:
             budget_code: BudgetReasonCode | None = None,
             proposal: PatchProposal | None = None,
             proposal_call: str | None = None,
+            provider_stage: str | None = None,
         ) -> MultiStepRunResult:
             nonlocal error_code, budget_reason, patch_proposal, proposal_call_id
             error_code = error
@@ -338,6 +342,7 @@ class MultiStepAgentOrchestrator:
                 patch_proposal=patch_proposal,
                 proposal_call_id=proposal_call_id,
                 error_code=error_code,
+                provider_failure_stage=provider_stage,
                 budget_reason_code=budget_reason,
                 events_dropped=events_dropped,
                 event_bytes=event_bytes,
@@ -394,11 +399,11 @@ class MultiStepAgentOrchestrator:
                 if isinstance(self._provider, ScopedContinuation):
                     self._provider.validate_scope(request)
                 timeout = budget.begin_model_request(config.request_timeout_seconds)
-            except ContinuationUnsupportedError:
+            except ContinuationUnsupportedError as error:
                 return finish(
                     MultiStepOutcome.CONTINUATION_UNSUPPORTED,
                     RunStatus.PARTIAL,
-                    "repository_feedback_disabled",
+                    error.failure_code or ToolCallFailureCode.INVALID_TOOL_CONTINUATION.value,
                     error=MultiStepErrorCode.REPOSITORY_FEEDBACK_DISABLED,
                 )
             except BudgetExceededError as error:
@@ -426,12 +431,17 @@ class MultiStepAgentOrchestrator:
                     MultiStepErrorCode.PROVIDER_TIMEOUT.value,
                     error=MultiStepErrorCode.PROVIDER_TIMEOUT,
                 )
-            except ContinuationUnsupportedError:
+            except ContinuationUnsupportedError as error:
+                try:
+                    budget.account_usage(f"multi-step-request-{budget.model_requests}", error.usage)
+                except BudgetExceededError as exceeded:
+                    return budget_failure(exceeded)
                 return finish(
                     MultiStepOutcome.CONTINUATION_UNSUPPORTED,
                     RunStatus.PARTIAL,
-                    "continuation_unsupported",
+                    error.failure_code or ToolCallFailureCode.INVALID_TOOL_CONTINUATION.value,
                     error=MultiStepErrorCode.CONTINUATION_UNSUPPORTED,
+                    provider_stage=error.failure_stage,
                 )
             except ProviderIncompleteError as incomplete:
                 try:
@@ -441,9 +451,19 @@ class MultiStepAgentOrchestrator:
                 except BudgetExceededError as error:
                     return budget_failure(error)
                 return finish(
-                    MultiStepOutcome.INCOMPLETE_RESPONSE, RunStatus.PARTIAL, "incomplete_response"
+                    MultiStepOutcome.INCOMPLETE_RESPONSE,
+                    RunStatus.PARTIAL,
+                    "incomplete_response",
+                    provider_stage=incomplete.failure_stage,
                 )
             except ModelProviderError as error:
+                if not isinstance(error, ProviderIncompleteError):
+                    try:
+                        budget.account_usage(
+                            f"multi-step-request-{budget.model_requests}", error.usage
+                        )
+                    except BudgetExceededError as exceeded:
+                        return budget_failure(exceeded)
                 if (
                     error.code is ProviderErrorCode.TIMEOUT
                     and deadline_limited
@@ -455,12 +475,24 @@ class MultiStepAgentOrchestrator:
                         BudgetReasonCode.RUN_DEADLINE_EXCEEDED.value,
                         budget_code=BudgetReasonCode.RUN_DEADLINE_EXCEEDED,
                     )
+                if error.failure_code == "invalid_tool_call":
+                    return finish(
+                        MultiStepOutcome.INVALID_TOOL_CALL,
+                        RunStatus.PARTIAL,
+                        "invalid_tool_call",
+                        error=MultiStepErrorCode.INVALID_TOOL_CALL,
+                    )
                 mapped = _provider_error(error.code)
+                safe_provider_codes = {item.value for item in ProviderFailureCode}
                 return finish(
                     MultiStepOutcome.PROVIDER_ERROR,
                     RunStatus.FAILED,
-                    mapped.value,
+                    error.failure_code
+                    if error.failure_code
+                    in ({item.value for item in ToolCallFailureCode} | safe_provider_codes)
+                    else mapped.value,
                     error=mapped,
+                    provider_stage=error.failure_stage,
                 )
             except Exception:
                 return finish(
@@ -577,7 +609,7 @@ class MultiStepAgentOrchestrator:
                 return finish(
                     MultiStepOutcome.INVALID_TOOL_CALL,
                     RunStatus.BLOCKED,
-                    MultiStepErrorCode.INVALID_TOOL_CALL.value,
+                    ToolCallFailureCode.PROVIDER_PROTOCOL_FAILURE.value,
                     error=MultiStepErrorCode.INVALID_TOOL_CALL,
                 )
             try:
@@ -591,11 +623,12 @@ class MultiStepAgentOrchestrator:
                     schema_version=arguments.schema_version,
                     replacements=arguments.replacements,
                 )
-            except (ToolRegistryError, TypeError, ValueError):
+            except (ToolRegistryError, TypeError, ValueError) as error:
+                failure_code = _tool_registry_failure_code(error)
                 return finish(
                     MultiStepOutcome.INVALID_TOOL_CALL,
                     RunStatus.BLOCKED,
-                    MultiStepErrorCode.INVALID_TOOL_CALL.value,
+                    failure_code,
                     error=MultiStepErrorCode.INVALID_TOOL_CALL,
                 )
             return finish(
@@ -616,11 +649,12 @@ class MultiStepAgentOrchestrator:
                 error.reason_code.value,
                 budget_code=error.reason_code,
             )
-        except ToolRegistryError:
+        except ToolRegistryError as error:
+            failure_code = _tool_registry_failure_code(error)
             return finish(
                 MultiStepOutcome.INVALID_TOOL_CALL,
                 RunStatus.BLOCKED,
-                MultiStepErrorCode.INVALID_TOOL_CALL.value,
+                failure_code,
                 error=MultiStepErrorCode.INVALID_TOOL_CALL,
             )
         move(RunStatus.EXECUTING, "read_only_tool_dispatch")
@@ -701,10 +735,11 @@ class MultiStepAgentOrchestrator:
             if actual.status is not ToolExecutionStatus.SUCCESS:
                 status, outcome = _tool_disposition(actual.status)
                 tool_error = _tool_error(actual.status)
+                rejection = _tool_failure_code(actual)
                 return finish(
                     outcome,
                     status,
-                    _safe_reason(actual.reason_code) or actual.status.value,
+                    rejection or _safe_reason(actual.reason_code) or actual.status.value,
                     error=tool_error,
                 )
             feedback.append(
@@ -815,6 +850,35 @@ def _event_size(event: MultiStepEvent) -> int:
 
 def _safe_reason(value: str | None) -> str | None:
     return value if isinstance(value, str) and _SAFE_REASON_CODE.fullmatch(value) else None
+
+
+def _tool_registry_failure_code(error: Exception) -> str:
+    if isinstance(error, ToolRegistryError):
+        if error.code is ToolRegistryErrorCode.UNKNOWN_TOOL:
+            return ToolCallFailureCode.UNKNOWN_FUNCTION.value
+        if error.code in {
+            ToolRegistryErrorCode.INVALID_CALL_ID,
+            ToolRegistryErrorCode.DUPLICATE_CALL_ID,
+        }:
+            return ToolCallFailureCode.PROVIDER_PROTOCOL_FAILURE.value
+    return ToolCallFailureCode.MALFORMED_ARGUMENTS.value
+
+
+def _tool_failure_code(result: ToolExecutionResult) -> str | None:
+    if result.status in {ToolExecutionStatus.POLICY_DENIED, ToolExecutionStatus.APPROVAL_REQUIRED}:
+        return ToolCallFailureCode.SCOPE_POLICY_REJECTED.value
+    if result.status is ToolExecutionStatus.VALIDATION_FAILURE:
+        if result.reason_code == ToolRegistryErrorCode.UNKNOWN_TOOL.value:
+            return ToolCallFailureCode.UNKNOWN_FUNCTION.value
+        if result.reason_code == "not_allowlisted":
+            return ToolCallFailureCode.DISALLOWED_FUNCTION.value
+        if result.reason_code in {
+            ToolRegistryErrorCode.INVALID_ARGUMENTS.value,
+            ToolRegistryErrorCode.ARGUMENTS_TOO_LARGE.value,
+        }:
+            return ToolCallFailureCode.MALFORMED_ARGUMENTS.value
+        return ToolCallFailureCode.PROVIDER_PROTOCOL_FAILURE.value
+    return None
 
 
 def _provider_error(code: ProviderErrorCode) -> MultiStepErrorCode:

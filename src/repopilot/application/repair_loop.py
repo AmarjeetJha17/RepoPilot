@@ -18,6 +18,7 @@ from repopilot.application.patch_proposals import (
 )
 from repopilot.application.patch_staging import PatchStager
 from repopilot.providers.base import (
+    ContinuationUnsupportedError,
     FinishReason,
     ModelIdentifier,
     ModelMessage,
@@ -25,6 +26,8 @@ from repopilot.providers.base import (
     ModelProviderError,
     ModelRequest,
     ModelRole,
+    ScopedContinuation,
+    TokenUsage,
     ToolCallResponse,
 )
 from repopilot.providers.mock import MockModelProvider
@@ -304,6 +307,13 @@ class RepairLoopResult:
     tool_proposals: int = 0
     input_tokens: int | None = None
     output_tokens: int | None = None
+    input_tokens_known_subtotal: int | None = None
+    output_tokens_known_subtotal: int | None = None
+    usage_reports: int = 0
+    missing_usage_reports: int = 0
+    input_missing_reports: int = 0
+    output_missing_reports: int = 0
+    provider_failure_stage: str | None = None
     events: tuple[RepairEvent, ...] = ()
     events_dropped: int = 0
     failure_category: RepairFailureCategory | None = None
@@ -406,6 +416,11 @@ class RepairLoopOrchestrator:
         events_dropped = 0
         input_tokens: int | None = None
         output_tokens: int | None = None
+        input_tokens_known_subtotal: int | None = None
+        output_tokens_known_subtotal: int | None = None
+        usage_reports = missing_usage_reports = 0
+        input_missing_reports = output_missing_reports = 0
+        provider_failure_stage: str | None = None
         feedback_bytes_sent = 0
         verification_seconds_used = 0.0
         source_unchanged: bool | None = None
@@ -452,6 +467,13 @@ class RepairLoopOrchestrator:
                 source_unchanged=source_unchanged,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                input_tokens_known_subtotal=input_tokens_known_subtotal,
+                output_tokens_known_subtotal=output_tokens_known_subtotal,
+                usage_reports=usage_reports,
+                missing_usage_reports=missing_usage_reports,
+                input_missing_reports=input_missing_reports,
+                output_missing_reports=output_missing_reports,
+                provider_failure_stage=provider_failure_stage,
                 failure_reason=reason,
                 model_requests=requests,
                 tool_proposals=tools,
@@ -616,6 +638,15 @@ class RepairLoopOrchestrator:
         tools = proposed.run.budget_snapshot.tool_call_proposals
         input_tokens = proposed.run.budget_snapshot.usage.input_tokens
         output_tokens = proposed.run.budget_snapshot.usage.output_tokens
+        input_tokens_known_subtotal = proposed.run.budget_snapshot.usage.input_tokens_known_subtotal
+        output_tokens_known_subtotal = (
+            proposed.run.budget_snapshot.usage.output_tokens_known_subtotal
+        )
+        usage_reports = proposed.run.budget_snapshot.usage.reports
+        missing_usage_reports = proposed.run.budget_snapshot.usage.missing_reports
+        input_missing_reports = proposed.run.budget_snapshot.usage.input_missing_reports
+        output_missing_reports = proposed.run.budget_snapshot.usage.output_missing_reports
+        provider_failure_stage = proposed.run.provider_failure_stage
         if (input_tokens is not None and input_tokens > limits.max_input_tokens) or (
             output_tokens is not None and output_tokens > limits.max_output_tokens
         ):
@@ -634,6 +665,10 @@ class RepairLoopOrchestrator:
                 else (
                     RepairOutcome.PARTIAL
                     if proposed.status is PatchProposalStatus.PARTIAL
+                    or proposed.run.outcome.value
+                    in ("incomplete_response", "provider_error", "limit_exceeded")
+                    or "limit" in reason
+                    or "budget" in reason
                     else RepairOutcome.BLOCKED
                 )
             )
@@ -987,10 +1022,7 @@ class RepairLoopOrchestrator:
                     outcome = RepairOutcome.REPAIR_EXHAUSTED
                 event(final_state, repair_count, reason or outcome.value)
                 return result()
-            repair_count += 1
-            requests += 1
-            tools += 1
-            if requests > limits.max_model_requests or tools > limits.max_tool_proposals:
+            if requests >= limits.max_model_requests or tools >= limits.max_tool_proposals:
                 reason, outcome, final_state = (
                     "repair_budget_exceeded",
                     RepairOutcome.PARTIAL,
@@ -1052,7 +1084,28 @@ class RepairLoopOrchestrator:
                     max(0.01, limits.max_run_seconds - (time.monotonic() - run_started)),
                 ),
                 run_id=config.run_id,
+                workspace_binding=getattr(self._dispatcher, "disclosure_binding", None),
             )
+            if isinstance(self._repair_provider, ScopedContinuation):
+                try:
+                    self._repair_provider.validate_scope(request)
+                except ContinuationUnsupportedError as error:
+                    reason = error.failure_code or "continuation_unsupported"
+                    outcome = (
+                        RepairOutcome.PARTIAL
+                        if "budget" in reason or "limit" in reason
+                        else RepairOutcome.BLOCKED
+                    )
+                    final_state = (
+                        RepairState.PARTIAL
+                        if outcome is RepairOutcome.PARTIAL
+                        else RepairState.BLOCKED
+                    )
+                    event(final_state, repair_count, reason)
+                    return result()
+            repair_count += 1
+            requests += 1
+            tools += 1
             try:
                 response = await _await_with_cancellation(
                     self._repair_provider.next_action(request),
@@ -1067,7 +1120,30 @@ class RepairLoopOrchestrator:
                 )
                 event(final_state, repair_count, reason)
                 return result()
-            except (TimeoutError, ModelProviderError):
+            except (TimeoutError, ModelProviderError) as error:
+                error_usage = error.usage if isinstance(error, ModelProviderError) else None
+                input_tokens, output_tokens = _add_usage_totals(
+                    input_tokens, output_tokens, error_usage
+                )
+                (
+                    input_tokens_known_subtotal,
+                    output_tokens_known_subtotal,
+                    usage_reports,
+                    missing_usage_reports,
+                    input_missing_reports,
+                    output_missing_reports,
+                ) = _account_known_usage(
+                    input_tokens_known_subtotal,
+                    output_tokens_known_subtotal,
+                    usage_reports,
+                    missing_usage_reports,
+                    input_missing_reports,
+                    output_missing_reports,
+                    error_usage,
+                )
+                provider_failure_stage = (
+                    error.failure_stage if isinstance(error, ModelProviderError) else None
+                )
                 reason, outcome, final_state = (
                     "repair_provider_failed",
                     RepairOutcome.PARTIAL,
@@ -1090,27 +1166,37 @@ class RepairLoopOrchestrator:
                 event(final_state, repair_count, reason)
                 return result()
             usage = response.usage
-            if usage is not None:
-                input_tokens = (
-                    None
-                    if usage.input_tokens is None or input_tokens is None
-                    else input_tokens + usage.input_tokens
+            input_tokens, output_tokens = _add_usage_totals(input_tokens, output_tokens, usage)
+            (
+                input_tokens_known_subtotal,
+                output_tokens_known_subtotal,
+                usage_reports,
+                missing_usage_reports,
+                input_missing_reports,
+                output_missing_reports,
+            ) = _account_known_usage(
+                input_tokens_known_subtotal,
+                output_tokens_known_subtotal,
+                usage_reports,
+                missing_usage_reports,
+                input_missing_reports,
+                output_missing_reports,
+                usage,
+            )
+            if (
+                input_tokens_known_subtotal is not None
+                and input_tokens_known_subtotal > limits.max_input_tokens
+            ) or (
+                output_tokens_known_subtotal is not None
+                and output_tokens_known_subtotal > limits.max_output_tokens
+            ):
+                reason, outcome, final_state = (
+                    "token_budget_exceeded",
+                    RepairOutcome.PARTIAL,
+                    RepairState.PARTIAL,
                 )
-                output_tokens = (
-                    None
-                    if usage.output_tokens is None or output_tokens is None
-                    else output_tokens + usage.output_tokens
-                )
-                if (input_tokens is not None and input_tokens > limits.max_input_tokens) or (
-                    output_tokens is not None and output_tokens > limits.max_output_tokens
-                ):
-                    reason, outcome, final_state = (
-                        "token_budget_exceeded",
-                        RepairOutcome.PARTIAL,
-                        RepairState.PARTIAL,
-                    )
-                    event(final_state, repair_count, reason)
-                    return result()
+                event(final_state, repair_count, reason)
+                return result()
             call = response.tool_calls[0]
             if call.name != "propose_patch" or not call.id or call.id in repair_call_ids:
                 reason, outcome, final_state = (
@@ -1265,13 +1351,77 @@ def _failure_category(outcome: RepairOutcome, reason: str | None) -> RepairFailu
         return RepairFailureCategory.VERIFICATION
     if "disclosure" in reason:
         return RepairFailureCategory.DISCLOSURE
-    if "provider" in reason:
+    if "provider" in reason or reason in {
+        "provider_timeout",
+        "provider_unavailable",
+        "provider_rate_limited",
+        "provider_authentication",
+        "provider_failure",
+    }:
         return RepairFailureCategory.PROVIDER
+    if "incomplete" in reason:
+        return RepairFailureCategory.INCOMPLETE
     if any(token in reason for token in ("budget", "limit", "deadline", "exhausted")):
         return RepairFailureCategory.BUDGET
     if "verification" in reason or "test_target" in reason:
         return RepairFailureCategory.INCOMPLETE
     return RepairFailureCategory.PARTIAL
+
+
+def _add_usage_totals(
+    input_total: int | None,
+    output_total: int | None,
+    usage: TokenUsage | None,
+) -> tuple[int | None, int | None]:
+    """Keep totals unknown if any request dimension is missing."""
+    if usage is None:
+        return None, None
+    return (
+        None
+        if input_total is None or usage.input_tokens is None
+        else input_total + usage.input_tokens,
+        None
+        if output_total is None or usage.output_tokens is None
+        else output_total + usage.output_tokens,
+    )
+
+
+def _account_known_usage(
+    input_subtotal: int | None,
+    output_subtotal: int | None,
+    reports: int,
+    missing_reports: int,
+    input_missing: int,
+    output_missing: int,
+    usage: TokenUsage | None,
+) -> tuple[int | None, int | None, int, int, int, int]:
+    """Retain reliable per-dimension subtotals without presenting them as totals."""
+    reports += 1
+    if usage is None:
+        return (
+            input_subtotal,
+            output_subtotal,
+            reports,
+            missing_reports + 1,
+            input_missing + 1,
+            output_missing + 1,
+        )
+    if usage.input_tokens is None:
+        input_missing += 1
+    else:
+        input_subtotal = (input_subtotal or 0) + usage.input_tokens
+    if usage.output_tokens is None:
+        output_missing += 1
+    else:
+        output_subtotal = (output_subtotal or 0) + usage.output_tokens
+    return (
+        input_subtotal,
+        output_subtotal,
+        reports,
+        missing_reports,
+        input_missing,
+        output_missing,
+    )
 
 
 def _staged_file_sha256(

@@ -257,6 +257,17 @@ class CaseStatus(StrEnum):
     NOT_RUN = "not_run"
 
 
+class LiveAttemptStatus(StrEnum):
+    """Provider-run lifecycle, separate from whether the candidate solved the task."""
+
+    NOT_RUN = "not_run"
+    STARTED = "started"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+
+
 class SafeCheckEvidence(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
@@ -286,9 +297,11 @@ class EvaluationCaseResult(BaseModel):
     repetition_index: int = Field(ge=0)
     mode: EvaluationMode
     baseline_kind: Literal["no_agent", "scripted_agent", "live_model", "static"]
+    live_attempt_status: LiveAttemptStatus | None = None
     status: CaseStatus
     provider: str
     model: str
+    resolved_model_id: str | None = None
     candidate_count: int = Field(ge=0)
     repair_attempts: int = Field(ge=0)
     proposals_submitted: int = Field(ge=0)
@@ -307,11 +320,20 @@ class EvaluationCaseResult(BaseModel):
     wall_time_seconds: float = Field(ge=0)
     failure_category: str | None = None
     failure_code: str | None = None
+    provider_failure_stage: str | None = None
     staging_outcome: str
     resource_limits: dict[str, int | float]
     checks: tuple[SafeCheckEvidence, ...] = ()
     token_input: int | None = Field(default=None, ge=0)
     token_output: int | None = Field(default=None, ge=0)
+    token_input_known_subtotal: int | None = Field(default=None, ge=0)
+    token_output_known_subtotal: int | None = Field(default=None, ge=0)
+    token_usage_reports: int = Field(default=0, ge=0)
+    token_usage_missing_reports: int = Field(default=0, ge=0)
+    token_input_missing_reports: int = Field(default=0, ge=0)
+    token_output_missing_reports: int = Field(default=0, ge=0)
+    provider_request_count: int = Field(default=0, ge=0)
+    estimated_cost_usd: float | None = Field(default=None, ge=0)
     oracle_evaluated: bool = False
 
 
@@ -343,6 +365,7 @@ class EvaluationMetrics(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
     task_success_rate: MetricValue
+    task_success_population: Literal["scripted_agent"] = "scripted_agent"
     public_verification_pass_rate: MetricValue
     repair_recovery_rate: MetricValue
     patch_staging_rate: MetricValue
@@ -351,6 +374,7 @@ class EvaluationMetrics(BaseModel):
     median_provider_tokens: float | None = Field(default=None, ge=0)
     attempted_cases: int = Field(ge=0)
     case_status_counts: tuple[tuple[str, int], ...]
+    population_task_success_rates: tuple[tuple[str, MetricValue], ...] = ()
 
 
 class ReproducibilityMetadata(BaseModel):
@@ -375,7 +399,7 @@ class ReproducibilityMetadata(BaseModel):
 class EvaluationReport(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2, 3]
     report_id: str
     metadata: ReproducibilityMetadata
     preflight: tuple[BenchmarkPreflightResult, ...] = ()

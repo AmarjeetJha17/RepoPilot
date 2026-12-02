@@ -120,6 +120,14 @@ class PatchStager:
         return PatchValidationResult(True)
 
     def stage(self, proposal: PatchProposal) -> PatchStagingResult:
+        """Serialize the complete stage operation against other owned workspace mutations."""
+        try:
+            with self._manager.synchronized(self._handle):
+                return self._stage_locked(proposal)
+        except WorkspaceError as error:
+            return PatchStagingResult(PatchStagingStatus.FAILED, reason=_workspace_failure(error))
+
+    def _stage_locked(self, proposal: PatchProposal) -> PatchStagingResult:
         """Freshly authorize and preflight every replacement before deterministic writes."""
         try:
             normalized = _parse_proposal(proposal)
@@ -169,7 +177,27 @@ class PatchStager:
         baseline_sha256: str,
         expected_current_sha256: str,
     ) -> PatchStagingResult:
-        """CAS-replace one previously authorized candidate while retaining its original baseline."""
+        """Serialize full revision validation, CAS replacement, and integrity verification."""
+        try:
+            with self._manager.synchronized(self._handle):
+                return self._revise_locked(
+                    proposal,
+                    authorized_path=authorized_path,
+                    baseline_sha256=baseline_sha256,
+                    expected_current_sha256=expected_current_sha256,
+                )
+        except WorkspaceError as error:
+            return PatchStagingResult(PatchStagingStatus.FAILED, reason=_workspace_failure(error))
+
+    def _revise_locked(
+        self,
+        proposal: PatchProposal,
+        *,
+        authorized_path: str,
+        baseline_sha256: str,
+        expected_current_sha256: str,
+    ) -> PatchStagingResult:
+        """CAS-replace one candidate and verify the entire workspace before releasing the lock."""
         try:
             normalized = _parse_proposal(proposal)
             if len(normalized.replacements) != 1:

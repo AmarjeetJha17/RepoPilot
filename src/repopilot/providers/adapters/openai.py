@@ -95,6 +95,36 @@ class OpenAIModelProvider:
         finally:
             session.expire()
 
+    @contextmanager
+    def live_evaluation_session(
+        self,
+        *,
+        run_id: UUID,
+        model: ModelIdentifier,
+        workspace_binding: object,
+        approved_path: str,
+        approved_sha256: str,
+        max_requests: int,
+        max_input_tokens: int,
+        max_output_tokens: int,
+    ) -> Iterator["LiveEvaluationSession"]:
+        """Open a no-storage, run-bound session for one explicitly authorized evaluation."""
+        session = LiveEvaluationSession(
+            self,
+            run_id,
+            model,
+            workspace_binding,
+            approved_path,
+            approved_sha256,
+            max_requests,
+            max_input_tokens,
+            max_output_tokens,
+        )
+        try:
+            yield session
+        finally:
+            session.expire()
+
     async def _create(
         self,
         request: ModelRequest,
@@ -103,6 +133,9 @@ class OpenAIModelProvider:
         *,
         stored: bool = False,
         previous: str | None = None,
+        no_store: bool = False,
+        max_output_tokens: int | None = None,
+        require_tool: bool = False,
     ) -> Response:
         try:
             async with asyncio.timeout(request.timeout_seconds):
@@ -111,9 +144,13 @@ class OpenAIModelProvider:
                     input=cast(ResponseInputParam, input_items),
                     tools=cast(list[FunctionToolParam], tools),
                     timeout=request.timeout_seconds,
-                    store=True if stored else openai.omit,
+                    store=True if stored else False if no_store else openai.omit,
                     previous_response_id=previous if previous else openai.omit,
-                    max_output_tokens=1024 if stored else openai.omit,
+                    max_output_tokens=(
+                        1024 if stored else max_output_tokens if max_output_tokens else openai.omit
+                    ),
+                    tool_choice="required" if require_tool else openai.omit,
+                    parallel_tool_calls=False if require_tool else openai.omit,
                 )
         except openai.AuthenticationError as error:
             raise ProviderAuthenticationError() from error
@@ -135,6 +172,249 @@ class OpenAIModelProvider:
             raise ProviderPermanentError() from error
         except TimeoutError as error:
             raise ProviderTimeoutError() from error
+
+
+class LiveEvaluationSession:
+    """Stateless full-history session with exact run scope and cumulative request limits."""
+
+    supports_conversation_continuation = True
+    allows_repository_feedback = True
+
+    def __init__(
+        self,
+        provider: OpenAIModelProvider,
+        run_id: UUID,
+        model: ModelIdentifier,
+        workspace_binding: object,
+        path: str,
+        sha256: str,
+        max_requests: int,
+        max_input_tokens: int,
+        max_output_tokens: int,
+    ) -> None:
+        if (
+            workspace_binding is None
+            or model.provider_id != _PROVIDER_ID
+            or not re.fullmatch(r"[a-zA-Z0-9_./-]{1,240}", path)
+            or ".." in path.split("/")
+            or not re.fullmatch(r"[a-f0-9]{64}", sha256)
+            or not 1 <= max_requests <= 4
+            or not 1 <= max_input_tokens <= 32_000
+            or not 16 <= max_output_tokens <= 8_000
+        ):
+            raise ValueError("Invalid live evaluation scope.")
+        self._provider = provider
+        self._run_id = run_id
+        self._model = model
+        self._workspace = workspace_binding
+        self._path = path
+        self._sha256 = sha256
+        self._max_requests = max_requests
+        self._max_input_tokens = max_input_tokens
+        self._max_output_tokens = max_output_tokens
+        self._requests = 0
+        self._input_tokens = 0
+        self._output_tokens = 0
+        self._active = True
+        self._expired = False
+        self._token: object | None = None
+        self._phase = "initial"
+        self._history_size = 0
+        self._expected: tuple[str, ...] = ()
+        self._approved_calls = False
+        self._seen_calls: set[str] = set()
+        self._usage_unknown = False
+
+    def expire(self) -> None:
+        self._expired = True
+        self._active = False
+        self._token = None
+        self._expected = ()
+        self._seen_calls.clear()
+
+    @property
+    def real_provider_request(self) -> bool:
+        """True only when backed by the adapter-owned SDK client, never an injected fake."""
+        return self._provider._owns_client
+
+    def validate_scope(self, request: ModelRequest) -> None:
+        self._prepare_request(request, preflight=True)
+
+    def _prepare_request(
+        self, request: ModelRequest, *, preflight: bool
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        items = self._input(request, preflight=preflight)
+        tools = (
+            _stored_session_tools(request.tools)
+            if self._phase in ("initial", "awaiting_tool")
+            else _translate_tools(tuple(create_patch_proposal_registry().export_schemas()))
+        )
+        encoded = json.dumps(
+            {"input": items, "tools": tools}, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        remaining_input_tokens = self._max_input_tokens - self._input_tokens
+        if len(encoded) > remaining_input_tokens:
+            raise ContinuationUnsupportedError(failure_code="input_token_budget_exceeded")
+        return items, tools
+
+    def _input(self, request: ModelRequest, *, preflight: bool = False) -> list[dict[str, object]]:
+        if (
+            not self._active
+            or self._expired
+            or self._usage_unknown
+            or request.run_id != self._run_id
+            or request.model != self._model
+            or request.workspace_binding is not self._workspace
+            or request.continuation is not self._token
+            or self._requests >= self._max_requests
+        ):
+            raise ContinuationUnsupportedError()
+        if self._max_output_tokens - self._output_tokens < 16:
+            raise ContinuationUnsupportedError(failure_code="output_token_budget_exhausted")
+        if self._phase in ("initial", "awaiting_tool"):
+            _stored_session_tools(request.tools)
+            if self._phase == "initial":
+                if tuple(message.role for message in request.messages) != (
+                    ModelRole.SYSTEM,
+                    ModelRole.USER,
+                ):
+                    raise ContinuationUnsupportedError()
+                return _translate_messages(request.messages)
+            return self._outputs(request.messages, consume=not preflight)
+        if self._phase == "repair":
+            tools = _translate_tools(request.tools)
+            proposal = _translate_tools(tuple(create_patch_proposal_registry().export_schemas()))
+            if tools != proposal or tuple(message.role for message in request.messages) != (
+                ModelRole.SYSTEM,
+                ModelRole.USER,
+            ):
+                raise ContinuationUnsupportedError()
+            return _translate_messages(request.messages)
+        raise ContinuationUnsupportedError()
+
+    async def next_action(self, request: ModelRequest) -> ModelResponse:
+        items, tools = self._prepare_request(request, preflight=False)
+        remaining_output_tokens = self._max_output_tokens - self._output_tokens
+        self._active = False
+        self._token = None
+        self._requests += 1
+        response = await self._provider._create(
+            request,
+            items,
+            tools,
+            no_store=True,
+            max_output_tokens=remaining_output_tokens,
+            require_tool=True,
+        )
+        if not isinstance(response, Response):
+            raise InvalidProviderResponseError()
+        try:
+            usage = _normalize_usage(getattr(response, "usage", None))
+        except InvalidProviderResponseError:
+            usage = None
+        if len(response.model_dump_json(warnings=False).encode("utf-8")) > 32_768:
+            raise InvalidProviderResponseError(usage)
+        if response.status == "incomplete" or response.incomplete_details is not None:
+            raise ProviderIncompleteError(usage)
+        try:
+            result = _normalize_response(response, {str(tool["name"]) for tool in tools})
+        except (InvalidProviderResponseError, ContinuationUnsupportedError) as error:
+            error.usage = usage
+            error.failure_code = (
+                "tool_scope_rejected"
+                if isinstance(error, ContinuationUnsupportedError)
+                else "invalid_tool_call"
+            )
+            raise
+        if result.model != self._model:
+            raise InvalidProviderResponseError(result.usage)
+        if result.usage is None:
+            self._usage_unknown = True
+        else:
+            usage_input = result.usage.input_tokens
+            usage_output = result.usage.output_tokens
+            if usage_input is None or usage_output is None:
+                self._usage_unknown = True
+            else:
+                self._input_tokens += usage_input
+                self._output_tokens += usage_output
+                if (
+                    self._input_tokens > self._max_input_tokens
+                    or self._output_tokens > self._max_output_tokens
+                ):
+                    raise ContinuationUnsupportedError(
+                        usage=result.usage, failure_code="reported_token_limit_exceeded"
+                    )
+        if self._phase == "initial" or self._phase == "awaiting_tool":
+            if isinstance(result, TextResponse):
+                self._phase = "done"
+                return result
+            if isinstance(result, ToolCallResponse):
+                if len(result.tool_calls) != 1:
+                    raise ContinuationUnsupportedError(
+                        usage=result.usage, failure_code="tool_scope_rejected"
+                    )
+                call = result.tool_calls[0]
+                if call.id in self._seen_calls:
+                    raise ContinuationUnsupportedError(
+                        usage=result.usage, failure_code="tool_scope_rejected"
+                    )
+                self._seen_calls.add(call.id)
+                if call.name == "propose_patch":
+                    self._phase = "repair"
+                    self._active = not self._usage_unknown and self._requests < self._max_requests
+                    return result
+                if call.name != "repo_read_text" or call.arguments.get("path") != self._path:
+                    raise ContinuationUnsupportedError(
+                        usage=result.usage, failure_code="tool_scope_rejected"
+                    )
+                if call.arguments.get("expected_sha256") not in (None, self._sha256):
+                    raise ContinuationUnsupportedError(
+                        usage=result.usage, failure_code="tool_scope_rejected"
+                    )
+                self._expected = (call.id,)
+                self._approved_calls = True
+                self._history_size = len(request.messages)
+                self._phase = "awaiting_tool"
+                self._token = object()
+                self._active = not self._usage_unknown and self._requests < self._max_requests
+                return replace(result, continuation=self._token)
+            raise ContinuationUnsupportedError(
+                usage=result.usage, failure_code="tool_scope_rejected"
+            )
+        if self._phase == "repair":
+            if not isinstance(result, ToolCallResponse) or len(result.tool_calls) != 1:
+                raise ContinuationUnsupportedError(
+                    usage=result.usage, failure_code="tool_scope_rejected"
+                )
+            call = result.tool_calls[0]
+            if call.name != "propose_patch" or call.id in self._seen_calls:
+                raise ContinuationUnsupportedError(
+                    usage=result.usage, failure_code="tool_scope_rejected"
+                )
+            self._seen_calls.add(call.id)
+            self._phase = "done"
+            self._active = False
+            return result
+        raise ContinuationUnsupportedError(usage=result.usage, failure_code="tool_scope_rejected")
+
+    def _outputs(
+        self, messages: tuple[ModelMessage, ...], *, consume: bool = True
+    ) -> list[dict[str, object]]:
+        delta = messages[self._history_size :]
+        if (
+            not self._approved_calls
+            or len(delta) != 2
+            or delta[0].role is not ModelRole.ASSISTANT
+            or tuple(call.id for call in delta[0].tool_calls) != self._expected
+            or delta[1].role is not ModelRole.TOOL
+            or delta[1].tool_call_id != self._expected[0]
+        ):
+            raise ContinuationUnsupportedError()
+        if consume:
+            self._approved_calls = False
+            self._token = None
+        return _translate_messages(messages)
 
 
 class StoredReadSession:

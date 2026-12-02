@@ -77,6 +77,10 @@ class UsageSnapshot:
     output_tokens: int | None
     reports: int
     missing_reports: int
+    input_tokens_known_subtotal: int | None = None
+    output_tokens_known_subtotal: int | None = None
+    input_missing_reports: int = 0
+    output_missing_reports: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +120,10 @@ class RuntimeBudget:
         self._output_tokens = 0
         self._input_known = True
         self._output_known = True
+        self._input_known_reports = 0
+        self._output_known_reports = 0
+        self._input_missing_reports = 0
+        self._output_missing_reports = 0
 
     @property
     def remaining_seconds(self) -> float:
@@ -130,6 +138,12 @@ class RuntimeBudget:
             ),
             reports=self._usage_reports,
             missing_reports=self._missing_usage_reports,
+            input_tokens_known_subtotal=(self._input_tokens if self._input_known_reports else None),
+            output_tokens_known_subtotal=(
+                self._output_tokens if self._output_known_reports else None
+            ),
+            input_missing_reports=self._input_missing_reports,
+            output_missing_reports=self._output_missing_reports,
         )
 
     def begin_model_request(self, requested_timeout: float) -> float:
@@ -185,15 +199,21 @@ class RuntimeBudget:
         if usage is None:
             self._missing_usage_reports += 1
             self._input_known = self._output_known = False
+            self._input_missing_reports += 1
+            self._output_missing_reports += 1
         else:
             if usage.input_tokens is None:
                 self._input_known = False
-            elif self._input_known:
+                self._input_missing_reports += 1
+            else:
                 self._input_tokens += usage.input_tokens
+                self._input_known_reports += 1
             if usage.output_tokens is None:
                 self._output_known = False
-            elif self._output_known:
+                self._output_missing_reports += 1
+            else:
                 self._output_tokens += usage.output_tokens
+                self._output_known_reports += 1
         self._check_reported_token_limits()
         return True
 
@@ -212,14 +232,14 @@ class RuntimeBudget:
     def _check_reported_token_limits(self) -> None:
         if (
             self.limits.max_reported_input_tokens is not None
-            and self.usage.input_tokens is not None
-            and self.usage.input_tokens > self.limits.max_reported_input_tokens
+            and self.usage.input_tokens_known_subtotal is not None
+            and self.usage.input_tokens_known_subtotal > self.limits.max_reported_input_tokens
         ):
             raise BudgetExceededError(BudgetReasonCode.REPORTED_INPUT_TOKENS)
         if (
             self.limits.max_reported_output_tokens is not None
-            and self.usage.output_tokens is not None
-            and self.usage.output_tokens > self.limits.max_reported_output_tokens
+            and self.usage.output_tokens_known_subtotal is not None
+            and self.usage.output_tokens_known_subtotal > self.limits.max_reported_output_tokens
         ):
             raise BudgetExceededError(BudgetReasonCode.REPORTED_OUTPUT_TOKENS)
 

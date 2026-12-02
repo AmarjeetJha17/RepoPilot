@@ -24,6 +24,7 @@ def aggregate_metrics(cases: Sequence[EvaluationCaseResult]) -> EvaluationMetric
         case
         for case in attempted
         if case.mode is EvaluationMode.REAL_DOCKER
+        and case.baseline_kind == "scripted_agent"
         and case.real_backend_used
         and case.oracle_evaluated
         and case.task_oracle_passed is not None
@@ -58,6 +59,22 @@ def aggregate_metrics(cases: Sequence[EvaluationCaseResult]) -> EvaluationMetric
         and case.regression_oracle_passed is not None
     )
     regression_failures = sum(case.regression_oracle_passed is False for case in regression)
+    populations: list[tuple[str, MetricValue]] = []
+    for name in ("no_agent", "scripted_agent", "live_model"):
+        rows = tuple(
+            case
+            for case in attempted
+            if case.baseline_kind == name
+            and case.mode in (EvaluationMode.REAL_DOCKER, EvaluationMode.LIVE_MODEL)
+            and case.real_backend_used
+            and case.oracle_evaluated
+            and case.task_oracle_passed is not None
+        )
+        population_success = sum(
+            case.task_oracle_passed is True and case.regression_oracle_passed is not False
+            for case in rows
+        )
+        populations.append((name, _rate(population_success, len(rows))))
     known_usage = tuple(
         case.token_input + case.token_output
         for case in attempted
@@ -76,6 +93,7 @@ def aggregate_metrics(cases: Sequence[EvaluationCaseResult]) -> EvaluationMetric
         median_provider_tokens=float(median(known_usage)) if known_usage else None,
         attempted_cases=len(attempted),
         case_status_counts=tuple(sorted(status_counts.items())),
+        population_task_success_rates=tuple(populations),
     )
 
 
