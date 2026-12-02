@@ -243,7 +243,11 @@ passing checks. The result must remain `staged_not_verified`; this is offline
 workflow coverage, not Docker or task-correctness evidence. Revision CAS and
 security boundaries have separate Linux tests in
 `tests/security/test_patch_staging_revision.py`, while typed evidence rules are
-covered in `tests/unit/test_repair_loop.py`.
+covered in `tests/unit/test_repair_loop.py`. The revision security tests coordinate
+a competing workspace write while a revision is paused between replacement and
+post-write verification, and repeatedly contend two compare-and-swap revisions.
+They require one accepted digest, a stale-hash failure, intact source bytes, and no
+cross-process safety claim.
 
 The real probe is opt-in: set `REPOPILOT_REPAIR_IMAGE` to a reviewed local
 `repository@sha256:<digest>` and optionally `REPOPILOT_DOCKER_CONTEXT=rootless`,
@@ -273,3 +277,54 @@ probe is separate from routine suites and must never pull an image. Evaluator
 private oracles are supplied from outside the checkout and copied only into
 disposable oracle-scoring workspaces. Reports must not retain test output or hidden
 assertion details.
+
+## Phase 5.6 live evaluation
+
+`tests/unit/test_live_evaluation_authorization.py` covers exact-run consent,
+case/image/model/suite binding, disclosure scopes, expiry, strict limits,
+pricing freshness, and worst-case estimated spend. The injected OpenAI contract
+tests assert `store=false`, no response-ID continuation, full correlated
+conversation replay, workspace/run binding, replay rejection, token bounds,
+and missing-usage fail-closed behavior. `EvaluationRunner` without matching
+authorization and `--execute-live` remains `NOT_RUN` and does not construct a
+provider. These injected tests do not establish live API success. Routine CI
+never contacts OpenAI; a real provider acceptance run requires separate human
+authorization.
+
+
+Live provider contract tests use injected SDK responses to cover completed plain-text responses,
+incomplete output and usage, invalid calls, and transport failures. They verify a single request
+per ambiguous result and ensure absent usage remains unknown.
+
+Gemini contract and security tests use injected `google-genai` response objects. They cover manual
+tool declarations, disabled SDK function execution/retries, signed read continuation, tool-phase
+scoping, thought-token accounting, unknown-usage fail-closed behavior, exact `model_version`
+identity and mismatch rejection, explicit `GEMINI_API_KEY` selection, and rejection of unauthorized
+paths. Pricing tests cover zero-cost free-tier inputs without assuming quota availability.
+`scripts/demo_gemini_offline.py` is a deterministic no-network provider demonstration. None of
+these tests establishes live Gemini API success.
+Injected Gemini tests additionally verify that the exact authorized path appears in the system
+instruction and both function schemas; the canonical in-scope read passes through the real
+dispatcher, while capability denial, out-of-scope paths, unknown/disallowed functions, malformed
+arguments, and invalid continuations retain distinct safe failure codes and reported usage.
+Continuation tests also assert original signed content ordering and provider function-call ID pairing.
+They cover signatures attached to any part, block a read when the full turn has no signature, and
+classify provider rejection of an opaque signature without logging its contents.
+Second-request failures retain safe request-stage metadata and earlier known usage subtotals while
+leaving cumulative totals unknown when that request has no trustworthy usage report.
+`tests/contract/test_gemini_http_continuation.py` sends synthetic requests through the installed
+SDK and a local `httpx.MockTransport`; it asserts the complete serialized second-request body,
+including the signed model turn, paired function response, authorized declarations, and absence of
+automatic retries. Synthetic HTTP 400 responses cover redacted reason-code mapping and the generic
+fallback. The transport cannot reach the network and its payload contains no real source or
+provider credential.
+The opt-in `tests/integration/test_gemini_rootless_acceptance.py` requires an operator-supplied
+external private-oracle root and external candidate file, plus the approved local image and rootless
+Docker daemon. The candidate file is not stored in the repository; its content is used only as a
+test-owned staged patch and never sent to a provider. This acceptance is separate from CI and makes
+no live-model success claim.
+
+
+The live-session contract also asserts that proposal and repair requests receive only the approved
+tool schemas and that each request's output cap is the remaining run-wide allowance. Injected
+reasoning-token usage is counted through the Responses output-token total.
