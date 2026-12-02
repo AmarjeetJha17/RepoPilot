@@ -27,7 +27,9 @@ from repopilot.application.live_evaluation import (
     LiveEvaluationPreflight,
     LivePricingConfiguration,
 )
+from repopilot.application.repair_loop import RepairOutcome
 from repopilot.evaluation.manifest import load_manifest
+from repopilot.evaluation.metrics import aggregate_metrics
 from repopilot.evaluation.models import (
     ArtifactReference,
     CaseStatus,
@@ -35,7 +37,7 @@ from repopilot.evaluation.models import (
     OracleReference,
     PrivateCaseArtifacts,
 )
-from repopilot.evaluation.oracle import OracleScore, score_candidate_with_docker
+from repopilot.evaluation.oracle import CandidateSnapshot, OracleScore, score_candidate_with_docker
 from repopilot.evaluation.runner import (
     EvaluationConfig,
     EvaluationRunner,
@@ -46,6 +48,7 @@ from repopilot.sandbox.execution import (
     CleanupStatus,
     ExecutionResult,
     ExecutionStatus,
+    ExecutionTimeoutPhase,
     VerificationCommand,
 )
 
@@ -397,3 +400,258 @@ def test_oracle_deadline_between_checks_stops_before_second_private_check(
     assert score.failure_code == "wall_time_deadline_exceeded"
     assert score.task_passed is False
     assert score.regression_passed is False
+
+
+def _run_final_oracle_case(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+    *,
+    live: bool = True,
+) -> tuple[object, FakeClock, list[float | None], RunDeadline | None, object, list[str]]:
+    runner, live_config, case, live_limits = _live_config()
+    clock = FakeClock()
+    runner._monotonic = clock
+    deadline = RunDeadline.after(3, clock=clock) if live else None
+    private_root = tmp_path / "private"
+    private_root.mkdir()
+    artifacts: dict[str, bytes] = {
+        "task.py": b"# synthetic task oracle\n",
+        "regression.py": b"# synthetic regression oracle\n",
+        "reference.py": b"# synthetic reference\n",
+        "scripted.py": b"# synthetic scripted candidate\n",
+    }
+    for path, content in artifacts.items():
+        (private_root / path).write_bytes(content)
+    oracle_refs = tuple(
+        OracleReference(
+            role=role,
+            path=f"{role}.py",
+            sha256=hashlib.sha256(artifacts[f"{role}.py"]).hexdigest(),
+        )
+        for role in ("task", "regression")
+    )
+    runner._private_root = private_root
+    runner._private_cases = {
+        case.id: PrivateCaseArtifacts(
+            case_id=case.id,
+            oracle_refs=oracle_refs,
+            reference_solution=ArtifactReference(
+                path="reference.py", sha256=hashlib.sha256(artifacts["reference.py"]).hexdigest()
+            ),
+            scripted_candidate=ArtifactReference(
+                path="scripted.py", sha256=hashlib.sha256(artifacts["scripted.py"]).hexdigest()
+            ),
+        )
+    }
+    snapshot = runner._fixture_snapshot(case)
+    assert isinstance(snapshot, CandidateSnapshot)
+    monkeypatch.setattr(runner_module, "capture_final_candidate", lambda *_args: snapshot)
+
+    repair = SimpleNamespace(
+        outcome=RepairOutcome.VERIFIED_CHECKS_PASSED,
+        attempts=(),
+        real_backend_used=True,
+        all_required_checks_passed=True,
+        source_unchanged=True,
+        candidate_count=1,
+        repair_attempts=0,
+        patch_proposals_submitted=1,
+        verification_executions=2,
+        failure_reason=None,
+        failure_category=None,
+        model_requests=1 if live else 0,
+        initial_proposal_status=None,
+        input_tokens=None,
+        output_tokens=None,
+        input_tokens_known_subtotal=None,
+        output_tokens_known_subtotal=None,
+        usage_reports=0,
+        missing_usage_reports=0,
+        input_missing_reports=0,
+        output_missing_reports=0,
+        provider_failure_stage=None,
+    )
+
+    class FakeRepairLoop:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def run(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
+            if scenario == "before_final_scoring":
+                assert deadline is not None
+                clock.value = deadline.expires_at
+            return repair
+
+    monkeypatch.setattr(runner_module, "RepairLoopOrchestrator", FakeRepairLoop)
+
+    class FakeLiveSession:
+        real_provider_request = True
+        resolved_model_id = "test-model"
+
+        async def __aenter__(self) -> FakeLiveSession:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    if live:
+        runner._live_session_factory = lambda *_args: FakeLiveSession()  # type: ignore[assignment]
+        config = live_config
+    else:
+        config = EvaluationConfig(
+            mode=EvaluationMode.REAL_DOCKER,
+            case_ids=(case.id,),
+            image=live_config.image,
+            docker_context="rootless",
+        )
+
+    timeouts: list[float | None] = []
+    score_calls: list[str] = []
+
+    class FakeOracleRunner:
+        is_trusted_real_backend = True
+        image_digest = live_config.image.split("@", maxsplit=1)[1]  # type: ignore[union-attr]
+        calls = 0
+
+        async def run(
+            self, request: object, *, timeout_seconds: float | None = None
+        ) -> ExecutionResult:
+            self.calls += 1
+            timeouts.append(timeout_seconds)
+            status = ExecutionStatus.PASSED
+            exit_code: int | None = 0
+            timeout_phase = None
+            if deadline is not None and scenario == "task_oracle_timeout" and self.calls == 1:
+                clock.value = deadline.expires_at
+                status = ExecutionStatus.TIMED_OUT
+                exit_code = None
+                timeout_phase = ExecutionTimeoutPhase.WORKLOAD_EXECUTION
+            elif deadline is not None and scenario == "between_oracles" and self.calls == 1:
+                clock.value = deadline.expires_at
+            elif (
+                deadline is not None and scenario == "regression_oracle_timeout" and self.calls == 2
+            ):
+                clock.value = deadline.expires_at
+                status = ExecutionStatus.TIMED_OUT
+                exit_code = None
+                timeout_phase = ExecutionTimeoutPhase.WORKLOAD_EXECUTION
+            elif deadline is not None:
+                clock.value += 0.25
+            return ExecutionResult(
+                execution_id=f"synthetic-{self.calls}",
+                command=request.command,  # type: ignore[attr-defined]
+                status=status,
+                exit_code=exit_code,
+                duration_seconds=0.25,
+                cleanup=CleanupStatus.REMOVED,
+                real_container=True,
+                isolation_inspected=True,
+                image_digest=self.image_digest,
+                workspace_sha256="c" * 64,
+                container_created=True,
+                execution_started=True,
+                execution_duration_seconds=0.25,
+                timeout_phase=timeout_phase,
+            )
+
+    monkeypatch.setattr(oracle_module, "_sandbox_runner", lambda *_args: FakeOracleRunner())
+    original_score = runner._score
+
+    async def score(*args: object, **kwargs: object) -> OracleScore:
+        score_calls.append(str(args[3]))
+        result = await original_score(*args, **kwargs)  # type: ignore[arg-type]
+        if scenario == "deadline_before_reporting" and args[3] == "candidate":
+            assert deadline is not None
+            clock.value = deadline.expires_at
+        return result
+
+    runner._score = score  # type: ignore[method-assign]
+    result = asyncio.run(
+        runner._run_scripted(
+            case,
+            config,
+            0,
+            None,
+            None,
+            live_authorization=config.live_authorization if live else None,
+            live_limits=live_limits if live else None,
+            deadline=deadline,
+        )
+    )
+    return result, clock, timeouts, deadline, case, score_calls
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_oracle_calls", "expected_score_calls"),
+    [
+        ("before_final_scoring", 0, 0),
+        ("task_oracle_timeout", 1, 1),
+        ("between_oracles", 1, 1),
+        ("regression_oracle_timeout", 2, 1),
+        ("deadline_before_reporting", 2, 1),
+    ],
+    ids=[
+        "expired-before-final-scoring",
+        "expires-during-task-oracle",
+        "expires-between-task-and-regression",
+        "expires-during-regression-oracle",
+        "expires-before-success-reporting",
+    ],
+)
+def test_live_runner_never_reports_success_after_final_oracle_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+    expected_oracle_calls: int,
+    expected_score_calls: int,
+) -> None:
+    result, _clock, timeouts, _deadline, _case, score_calls = _run_final_oracle_case(
+        monkeypatch, tmp_path, scenario
+    )
+
+    assert result.failure_code == "wall_time_deadline_exceeded"
+    assert result.task_oracle_passed is not True
+    assert result.all_required_checks_passed is False
+    assert result.live_attempt_status.value == "budget_exhausted"
+    assert len(timeouts) == expected_oracle_calls
+    assert len(score_calls) == expected_score_calls
+    metrics = aggregate_metrics((result,))
+    live_rate = dict(metrics.population_task_success_rates)["live_model"]
+    assert live_rate.numerator == 0
+
+
+def test_final_oracle_checks_receive_remaining_deadline_and_can_succeed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result, _clock, timeouts, deadline, case, _score_calls = _run_final_oracle_case(
+        monkeypatch, tmp_path, "success"
+    )
+
+    assert deadline is not None
+    assert result.failure_code is None
+    assert result.task_oracle_passed is True
+    assert result.regression_oracle_passed is True
+    assert result.all_required_checks_passed is True
+    assert result.live_attempt_status.value == "completed"
+    assert timeouts == [3.0, 2.75]
+    assert all(value <= case.resource_limits.timeout_seconds for value in timeouts)
+    metrics = aggregate_metrics((result,))
+    live_rate = dict(metrics.population_task_success_rates)["live_model"]
+    assert (live_rate.numerator, live_rate.denominator) == (1, 1)
+
+
+def test_scripted_docker_scoring_without_live_deadline_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result, _clock, timeouts, deadline, _case, _score_calls = _run_final_oracle_case(
+        monkeypatch, tmp_path, "success", live=False
+    )
+
+    assert deadline is None
+    assert result.failure_code is None
+    assert result.task_oracle_passed is True
+    assert result.regression_oracle_passed is True
+    assert result.all_required_checks_passed is True
+    assert result.live_attempt_status is None
+    assert timeouts == [None, None]

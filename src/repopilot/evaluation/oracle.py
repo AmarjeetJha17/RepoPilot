@@ -243,6 +243,15 @@ async def score_candidate_with_docker(
                 and results[1].status is ExecutionStatus.PASSED
             )
             checks = tuple(_safe_evidence(item, snapshot.candidate_sha256) for item in results)
+            if deadline_at is not None and monotonic() >= deadline_at:
+                return OracleScore(
+                    False,
+                    False,
+                    checks,
+                    real,
+                    workspace_unchanged,
+                    "wall_time_deadline_exceeded",
+                )
             return OracleScore(task_passed, regression_passed, checks, real, workspace_unchanged)
         finally:
             manager.close()

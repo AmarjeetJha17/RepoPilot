@@ -1128,7 +1128,28 @@ class EvaluationRunner:
         )
         oracle: OracleScore | None = None
         if config.mode in (EvaluationMode.REAL_DOCKER, EvaluationMode.LIVE_MODEL):
-            oracle = await self._score(case, snapshot, config, "candidate", repetition)
+            if deadline is not None and deadline.expired:
+                oracle = OracleScore(
+                    False,
+                    False,
+                    (),
+                    False,
+                    False,
+                    "wall_time_deadline_exceeded",
+                )
+            else:
+                oracle = await self._score(
+                    case, snapshot, config, "candidate", repetition, deadline
+                )
+        if deadline is not None and deadline.expired and oracle is not None:
+            oracle = OracleScore(
+                False,
+                False,
+                oracle.checks,
+                oracle.real_backend_used,
+                oracle.workspace_unchanged,
+                "wall_time_deadline_exceeded",
+            )
         oracle_evaluated = oracle is not None and oracle.real_backend_used
         succeeded = bool(
             oracle_evaluated
@@ -1162,8 +1183,14 @@ class EvaluationRunner:
             live_attempt_status=(
                 LiveAttemptStatus.BUDGET_EXHAUSTED
                 if live_authorization is not None
-                and repair.failure_category is not None
-                and repair.failure_category.value == "budget"
+                and (
+                    (deadline is not None and deadline.expired)
+                    or (oracle is not None and oracle.failure_code == "wall_time_deadline_exceeded")
+                    or (
+                        repair.failure_category is not None
+                        and repair.failure_category.value == "budget"
+                    )
+                )
                 else LiveAttemptStatus.COMPLETED
                 if live_authorization is not None and succeeded and repair.model_requests > 0
                 else LiveAttemptStatus.FAILED
