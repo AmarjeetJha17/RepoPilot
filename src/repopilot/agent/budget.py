@@ -20,6 +20,7 @@ class BudgetReasonCode(StrEnum):
 
     MODEL_REQUEST_LIMIT = "model_request_limit"
     RUN_DEADLINE_EXCEEDED = "run_deadline_exceeded"
+    WALL_TIME_DEADLINE_EXCEEDED = "wall_time_deadline_exceeded"
     TOOL_CALLS_PER_RESPONSE = "tool_calls_per_response_limit"
     TOTAL_TOOL_CALLS = "total_tool_call_limit"
     REPAIR_ATTEMPTS = "repair_attempt_limit"
@@ -46,6 +47,7 @@ class BudgetConfig:
     max_repair_attempts: int = 3
     max_reported_input_tokens: int | None = None
     max_reported_output_tokens: int | None = None
+    deadline_at: float | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -67,6 +69,12 @@ class BudgetConfig:
             or self.max_run_seconds <= 0
         ):
             raise ValueError("Run duration budget must be positive and finite.")
+        if self.deadline_at is not None and (
+            isinstance(self.deadline_at, bool)
+            or not isinstance(self.deadline_at, int | float)
+            or not _is_finite(self.deadline_at)
+        ):
+            raise ValueError("Absolute run deadline must be finite.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +101,7 @@ class BudgetSnapshot:
     repair_attempts: int
     elapsed_seconds: float
     usage: UsageSnapshot
+    remaining_seconds: float = 0.0
 
 
 class RuntimeBudget:
@@ -127,7 +136,11 @@ class RuntimeBudget:
 
     @property
     def remaining_seconds(self) -> float:
-        return max(0.0, self.limits.max_run_seconds - (self._read_clock() - self._started_at))
+        now = self._read_clock()
+        own_remaining = self.limits.max_run_seconds - (now - self._started_at)
+        if self.limits.deadline_at is not None:
+            return max(0.0, min(own_remaining, self.limits.deadline_at - now))
+        return max(0.0, own_remaining)
 
     @property
     def usage(self) -> UsageSnapshot:
@@ -159,7 +172,12 @@ class RuntimeBudget:
             raise BudgetExceededError(BudgetReasonCode.MODEL_REQUEST_LIMIT)
         remaining = self.remaining_seconds
         if remaining <= 0:
-            raise BudgetExceededError(BudgetReasonCode.RUN_DEADLINE_EXCEEDED)
+            reason = (
+                BudgetReasonCode.WALL_TIME_DEADLINE_EXCEEDED
+                if self.limits.deadline_at is not None
+                else BudgetReasonCode.RUN_DEADLINE_EXCEEDED
+            )
+            raise BudgetExceededError(reason)
         self.model_requests += 1
         return min(float(requested_timeout), remaining)
 
@@ -227,6 +245,7 @@ class RuntimeBudget:
             repair_attempts=self.repair_attempts,
             elapsed_seconds=elapsed,
             usage=self.usage,
+            remaining_seconds=self.remaining_seconds,
         )
 
     def _check_reported_token_limits(self) -> None:

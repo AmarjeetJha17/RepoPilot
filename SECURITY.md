@@ -477,3 +477,24 @@ minimum is 16). Provider output usage includes reasoning tokens. Cumulative inpu
 from provider reports; because Responses has no input-token cap parameter, one in-flight request
 can exceed the configured input ceiling before RepoPilot can observe usage, after which the session
 fails closed. This token budget is not an absolute provider billing cap.
+
+### Live run deadline and authorization claim durability
+
+An authorized live run starts one monotonic wall-time deadline before live preflight. The same
+absolute deadline bounds Docker readiness, baseline and reference oracle checks, provider session
+creation and requests, staging/repair, verification, and final oracle scoring. A new operation is
+not started after expiry, and incomplete oracle evidence cannot qualify as success. Each provider,
+readiness, and verifier operation receives no more than its configured timeout or remaining run
+allowance. Owned-container removal and filesystem/resource release still run during cleanup and
+can overrun the deadline; RepoPilot does not claim a hard real-time bound on scheduler delays,
+kernel work, or cleanup.
+
+Live authorization claims use exclusive creation in a private local state directory with mode
+0600, then synchronize new directory entries, the claim file, and its containing directory before
+provider construction. Only recognized persistent local Linux filesystem types are accepted;
+unknown, remote, and unsupported non-POSIX environments fail closed. If a
+sync or close operation fails, the possibly created claim is retained and the live run stops; an
+operator must issue a new authorization rather than infer whether the old claim persisted. The
+guarantee depends on the local filesystem and storage stack honoring `fsync`; it cannot cover
+hardware/cache failures or filesystem implementations that misreport durable writes. Claims are
+atomic across cooperating processes on filesystems that provide POSIX exclusive-create semantics.

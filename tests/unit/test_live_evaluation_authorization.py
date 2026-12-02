@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from multiprocessing import get_context
 from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
@@ -87,6 +89,15 @@ def _validate(
         image_digest="sha256:" + "b" * 64,
         now=now,
     )
+
+
+def _claim_in_process(authorization: LiveEvaluationAuthorization, root: str, queue: object) -> None:
+    try:
+        claim_live_authorization_once(authorization, state_root=Path(root))
+    except ValueError as error:
+        queue.put(str(error))  # type: ignore[attr-defined]
+    else:
+        queue.put("claimed")  # type: ignore[attr-defined]
 
 
 def test_matching_explicit_authorization_and_pricing_produce_a_bounded_preflight() -> None:
@@ -267,6 +278,7 @@ def test_live_authorization_is_atomically_consumed_once(tmp_path: Path) -> None:
     claims = tuple(state_root.glob("*.claimed"))
     assert len(claims) == 1
     assert claims[0].read_bytes() == b""
+    assert stat.S_IMODE(claims[0].stat().st_mode) == 0o600
     with pytest.raises(ValueError, match="live_authorization_replayed"):
         claim_live_authorization_once(authorization, state_root=state_root)
 
@@ -304,6 +316,64 @@ def test_replay_claim_is_atomic_across_competing_threads(tmp_path: Path) -> None
 
     assert sorted(outcomes) == [False, True]
     assert len(tuple(state_root.glob("*.claimed"))) == 1
+
+
+def test_replay_claim_is_atomic_across_processes(tmp_path: Path) -> None:
+    authorization, _, _ = _contracts()
+    state_root = tmp_path / "state"
+    context = get_context("spawn")
+    queue = context.Queue()
+    workers = [
+        context.Process(
+            target=_claim_in_process,
+            args=(authorization, str(state_root), queue),
+        )
+        for _ in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    outcomes = [queue.get(timeout=10) for _ in workers]
+    for worker in workers:
+        worker.join(timeout=10)
+        assert worker.exitcode == 0
+
+    assert sorted(outcomes) == ["claimed", "live_authorization_replayed"]
+    assert len(tuple(state_root.glob("*.claimed"))) == 1
+
+
+@pytest.mark.parametrize(
+    "failed_sync", ["file", "directory"], ids=["claim-file", "claim-directory"]
+)
+def test_claim_sync_failures_fail_closed_and_keep_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_sync: str
+) -> None:
+    import repopilot.application.live_evaluation as live_evaluation
+
+    authorization, _, _ = _contracts()
+    state_root = tmp_path / "state"
+    original_fsync = live_evaluation.os.fsync
+
+    def fail_selected_sync(descriptor: int) -> None:
+        descriptor_stat = live_evaluation.os.fstat(descriptor)
+        is_claim_file = stat.S_ISREG(descriptor_stat.st_mode)
+        root_stat = state_root.stat()
+        is_claim_directory = stat.S_ISDIR(descriptor_stat.st_mode) and (
+            descriptor_stat.st_dev,
+            descriptor_stat.st_ino,
+        ) == (root_stat.st_dev, root_stat.st_ino)
+        if (failed_sync == "file" and is_claim_file) or (
+            failed_sync == "directory" and is_claim_directory
+        ):
+            raise OSError("injected sync failure")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(live_evaluation.os, "fsync", fail_selected_sync)
+    with pytest.raises(OSError, match="injected sync failure"):
+        claim_live_authorization_once(authorization, state_root=state_root)
+
+    claims = tuple(state_root.glob("*.claimed"))
+    assert len(claims) == 1
+    assert stat.S_IMODE(claims[0].stat().st_mode) == 0o600
 
 
 def test_gpt_5_mini_proposed_token_caps_cost_eleven_mills_at_current_standard_rates() -> None:

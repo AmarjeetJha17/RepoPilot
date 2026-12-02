@@ -167,3 +167,24 @@ recorded even when the returned response is incomplete or rejected; if no trustw
 returned, token counts and cost remain unknown. No automatic retry follows a failed or ambiguous
 provider request. The output-token cap includes reasoning tokens, so reasoning can exhaust the
 cap before a proposal is produced.
+
+Each authorized live evaluation uses one absolute monotonic wall-time deadline started before
+readiness and private-oracle preflight. The remaining time is carried through baseline/reference
+scoring, provider session and request work, staging, repair, candidate verification, and final
+oracle scoring. Operations receive the smaller of their own timeout and the remaining run time;
+once expired, no further provider or oracle operation starts, and incomplete scoring is a timeout,
+never success. Docker/container and workspace cleanup is still attempted after expiration and may
+overrun while removing owned resources. This is a bounded-work policy, not a hard real-time
+guarantee.
+
+The authorization replay claim is created exclusively with mode 0600 and synchronized with new
+directory entries, the claim file, and its containing state directory before provider construction.
+Only recognized persistent local Linux filesystems are accepted. A failed sync leaves a potentially persistent claim in place, and that
+authorization is treated as consumed/uncertain; issue a new authorization rather than retrying it.
+Cross-process atomicity and crash durability rely on POSIX exclusive-create and `fsync` behavior
+of the selected local filesystem and its storage stack. Tests use process contention and injected
+sync failures; they do not simulate destructive power loss.
+
+The Gemini adapter's supported SDK range starts at `google-genai` 1.75.0 and remains below 2.0;
+this is the version used for request serialization and continuation contract validation. SDK
+upgrades require rerunning the injected serialization contract suite before changing the lock.

@@ -10,7 +10,7 @@ import random
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -20,6 +20,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from repopilot.agent.budget import BudgetConfig
 from repopilot.agent.contracts import ToolCall
+from repopilot.agent.deadline import RunDeadline
 from repopilot.agent.multistep import MultiStepConfig
 from repopilot.application.live_evaluation import (
     LiveEvaluationAuthorization,
@@ -204,6 +205,7 @@ class EvaluationRunner:
         *,
         repo_revision: str,
         live_session_factory: LiveSessionFactory | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if not isinstance(suite, LoadedBenchmarkSuite):
             raise TypeError("suite must be a validated LoadedBenchmarkSuite")
@@ -215,6 +217,7 @@ class EvaluationRunner:
         self._private_root = None if suite.private_root is None else Path(suite.private_root)
         self._private_cases = {item.case_id: item for item in suite.private_cases}
         self._live_session_factory = live_session_factory
+        self._monotonic = monotonic
 
     async def run(
         self,
@@ -225,6 +228,14 @@ class EvaluationRunner:
         """Run a mode over controlled case order and return records for every selected case."""
         if not isinstance(config, EvaluationConfig):
             raise TypeError("config must be an EvaluationConfig")
+        deadline = (
+            RunDeadline.after(
+                config.live_authorization.max_wall_seconds,
+                clock=self._monotonic,
+            )
+            if config.mode is EvaluationMode.LIVE_MODEL and config.live_authorization is not None
+            else None
+        )
         started = datetime.now(UTC)
         cases = self._select_cases(config)
         preflight: list[BenchmarkPreflightResult] = []
@@ -256,7 +267,7 @@ class EvaluationRunner:
             else:
                 assert live_preflight is not None
                 await self._run_live(
-                    cases, config, preflight, records, cancellation, live_preflight
+                    cases, config, preflight, records, cancellation, live_preflight, deadline
                 )
         elif config.mode is EvaluationMode.REAL_DOCKER:
             readiness_code = (
@@ -427,11 +438,31 @@ class EvaluationRunner:
         records: list[EvaluationCaseResult],
         cancellation: asyncio.Event | None,
         live_limits: LiveEvaluationPreflight,
+        deadline: RunDeadline | None,
     ) -> None:
         """Run an authorized single case after Docker and oracle readiness gates."""
         case = cases[0]
         authorization = config.live_authorization
         assert authorization is not None
+
+        def record_deadline_timeout() -> None:
+            timeout_record = self._not_run(
+                case,
+                config,
+                "live_model",
+                CaseStatus.LIVE_MODEL_NOT_RUN,
+                "wall_time_deadline_exceeded",
+            )
+            if deadline is not None:
+                timeout_record = timeout_record.model_copy(
+                    update={"wall_time_seconds": deadline.elapsed_seconds}
+                )
+            records.append(timeout_record)
+
+        if deadline is not None and deadline.expired:
+            record_deadline_timeout()
+            preflight.append(self._failed_preflight(case, "wall_time_deadline_exceeded"))
+            return
         code = (
             "private_artifacts_not_configured"
             if not self._has_private_artifacts(cases)
@@ -439,7 +470,7 @@ class EvaluationRunner:
             if not os.environ.get(
                 "OPENAI_API_KEY" if config.live_provider_id == "openai" else "GEMINI_API_KEY"
             )
-            else await self._docker_readiness(config)
+            else await self._docker_readiness(config, deadline)
         )
         if code is not None:
             records.append(
@@ -476,9 +507,21 @@ class EvaluationRunner:
         reference_snapshot = _replace_candidate(
             baseline_snapshot, case.allowed_modification_paths[0], reference_content
         )
-        baseline_score = await self._score(case, baseline_snapshot, config, "preflight-baseline", 0)
-        reference_score = await self._score(
-            case, reference_snapshot, config, "preflight-reference", 0
+        baseline_score = await self._score(
+            case, baseline_snapshot, config, "preflight-baseline", 0, deadline
+        )
+        timed_out = baseline_score.failure_code == "wall_time_deadline_exceeded"
+        reference_score = (
+            OracleScore(False, False, (), False, True, "wall_time_deadline_exceeded")
+            if timed_out or (deadline is not None and deadline.expired)
+            else await self._score(
+                case, reference_snapshot, config, "preflight-reference", 0, deadline
+            )
+        )
+        timed_out = (
+            timed_out
+            or reference_score.failure_code == "wall_time_deadline_exceeded"
+            or (deadline is not None and deadline.expired)
         )
         valid = (
             baseline_score.real_backend_used
@@ -503,7 +546,9 @@ class EvaluationRunner:
                 workspace_unchanged=baseline_score.workspace_unchanged
                 and reference_score.workspace_unchanged,
                 valid=valid,
-                failure_code=None if valid else "oracle_preflight_failed",
+                failure_code=None
+                if valid
+                else ("wall_time_deadline_exceeded" if timed_out else "oracle_preflight_failed"),
             )
         )
         if not valid:
@@ -512,10 +557,13 @@ class EvaluationRunner:
                     case,
                     config,
                     "live_model",
-                    CaseStatus.UNSUPPORTED,
-                    "oracle_preflight_failed",
+                    CaseStatus.LIVE_MODEL_NOT_RUN if timed_out else CaseStatus.UNSUPPORTED,
+                    "wall_time_deadline_exceeded" if timed_out else "oracle_preflight_failed",
                 )
             )
+            return
+        if deadline is not None and deadline.expired:
+            record_deadline_timeout()
             return
         try:
             claim_live_authorization_once(authorization)
@@ -535,6 +583,9 @@ class EvaluationRunner:
                 )
             )
             return
+        if deadline is not None and deadline.expired:
+            record_deadline_timeout()
+            return
         result = await self._run_scripted(
             case,
             config,
@@ -543,7 +594,10 @@ class EvaluationRunner:
             cancellation,
             live_authorization=authorization,
             live_limits=live_limits,
+            deadline=deadline,
         )
+        if deadline is not None:
+            result = result.model_copy(update={"wall_time_seconds": deadline.elapsed_seconds})
         records.append(result)
 
     def _select_cases(self, config: EvaluationConfig) -> tuple[BenchmarkCase, ...]:
@@ -566,20 +620,33 @@ class EvaluationRunner:
             case.id in self._private_cases for case in cases
         )
 
-    async def _docker_readiness(self, config: EvaluationConfig) -> str | None:
+    async def _docker_readiness(
+        self, config: EvaluationConfig, deadline: RunDeadline | None = None
+    ) -> str | None:
         if config.image is None:
             return "image_not_configured"
+        if deadline is not None and deadline.expired:
+            return "wall_time_deadline_exceeded"
         try:
             docker_context = DockerContext(config.docker_context)
             with tempfile.TemporaryDirectory(prefix="repopilot-eval-probe-") as temp:
-                readiness = await diagnose_docker(
+                readiness_call = diagnose_docker(
                     SandboxConfig(config.image),
                     Path(temp),
                     docker_context=docker_context,
                 )
+                readiness = (
+                    await asyncio.wait_for(readiness_call, timeout=deadline.remaining_seconds)
+                    if deadline is not None
+                    else await readiness_call
+                )
             return None if readiness.status is ReadinessStatus.READY else readiness.reason.value
         except (OSError, RuntimeError, ValueError, TimeoutError):
-            return "docker_not_ready"
+            return (
+                "wall_time_deadline_exceeded"
+                if deadline is not None and deadline.expired
+                else "docker_not_ready"
+            )
 
     async def _run_simulated(
         self,
@@ -790,6 +857,7 @@ class EvaluationRunner:
         *,
         live_authorization: LiveEvaluationAuthorization | None = None,
         live_limits: LiveEvaluationPreflight | None = None,
+        deadline: RunDeadline | None = None,
     ) -> EvaluationCaseResult:
         started = time.monotonic()
         run_id = (
@@ -856,6 +924,9 @@ class EvaluationRunner:
                 max_requests = live_authorization.max_model_requests if live_authorization else 4
                 max_repairs = live_authorization.max_repair_attempts if live_authorization else 1
                 max_wall = live_authorization.max_wall_seconds if live_authorization else 300
+                remaining_wall = (
+                    deadline.remaining_seconds if deadline is not None else float(max_wall)
+                )
                 max_input = live_authorization.max_input_tokens if live_authorization else 100_000
                 max_output = live_authorization.max_output_tokens if live_authorization else 32_000
                 multi_config = MultiStepConfig(
@@ -871,8 +942,9 @@ class EvaluationRunner:
                         max_repair_attempts=max_repairs,
                         max_reported_input_tokens=max_input,
                         max_reported_output_tokens=max_output,
+                        deadline_at=None if deadline is None else deadline.expires_at,
                     ),
-                    request_timeout_seconds=min(30.0, float(max_wall)),
+                    request_timeout_seconds=min(30.0, max(0.001, remaining_wall)),
                 )
                 loop_config = RepairLoopConfig(
                     allow_staged_writes=True,
@@ -881,14 +953,17 @@ class EvaluationRunner:
                     max_repair_attempts=max_repairs,
                     max_model_requests=max_requests,
                     max_tool_proposals=max_requests,
-                    max_run_seconds=max_wall,
-                    max_verification_seconds=min(120.0, float(max_wall)),
-                    request_timeout_seconds=min(30.0, float(max_wall)),
+                    max_run_seconds=min(float(max_wall), max(0.001, remaining_wall)),
+                    max_verification_seconds=min(
+                        120.0, float(max_wall), max(0.001, remaining_wall)
+                    ),
+                    request_timeout_seconds=min(30.0, max(0.001, remaining_wall)),
                     max_input_tokens=max_input,
                     max_output_tokens=max_output,
                     test_paths=case.public_verification_targets,
                     allowed_modification_paths=case.allowed_modification_paths,
                     max_generated_patch_bytes=16_384,
+                    deadline_at=None if deadline is None else deadline.expires_at,
                 )
                 disclosure = None
                 if live_authorization is not None:
@@ -911,6 +986,7 @@ class EvaluationRunner:
                         handle=handle,
                         stager=stager,
                         sandbox=runner,
+                        monotonic=self._monotonic,
                     )
                     return await orchestrator.run(
                         multi_config,
@@ -929,22 +1005,47 @@ class EvaluationRunner:
                     )
                     if authorization_error is not None or current_limits != live_limits:
                         provider_creation_failure = authorization_error or "live_preflight_changed"
+                    elif deadline is not None and deadline.expired:
+                        provider_creation_failure = "wall_time_deadline_exceeded"
                     else:
                         try:
-                            async with self._live_session_factory(
-                                run_id,
-                                input_model,
-                                dispatcher.disclosure_binding,
-                                case.allowed_modification_paths[0],
-                                hashlib.sha256(baseline).hexdigest(),
-                                live_authorization,
-                            ) as provider:
-                                if getattr(provider, "real_provider_request", False) is not True:
-                                    raise ValueError("live_provider_not_real")
-                                repair = await execute(provider)
-                                candidate_model_id = getattr(provider, "resolved_model_id", None)
-                                if isinstance(candidate_model_id, str):
-                                    resolved_model_id = candidate_model_id
+                            provider_timeout = (
+                                deadline.remaining_seconds
+                                if deadline is not None
+                                else remaining_wall
+                            )
+                            if provider_timeout <= 0:
+                                provider_creation_failure = "wall_time_deadline_exceeded"
+                            else:
+                                session = self._live_session_factory(
+                                    run_id,
+                                    input_model,
+                                    dispatcher.disclosure_binding,
+                                    case.allowed_modification_paths[0],
+                                    hashlib.sha256(baseline).hexdigest(),
+                                    live_authorization,
+                                )
+                                async with AsyncExitStack() as stack:
+                                    provider = await asyncio.wait_for(
+                                        stack.enter_async_context(session), timeout=provider_timeout
+                                    )
+                                    if (
+                                        getattr(provider, "real_provider_request", False)
+                                        is not True
+                                    ):
+                                        raise ValueError("live_provider_not_real")
+                                    repair = await execute(provider)
+                                    candidate_model_id = getattr(
+                                        provider, "resolved_model_id", None
+                                    )
+                                    if isinstance(candidate_model_id, str):
+                                        resolved_model_id = candidate_model_id
+                        except TimeoutError:
+                            provider_creation_failure = (
+                                "wall_time_deadline_exceeded"
+                                if deadline is not None and deadline.expired
+                                else "provider_timeout"
+                            )
                         except asyncio.CancelledError:
                             raise
                         except Exception:
@@ -1150,6 +1251,7 @@ class EvaluationRunner:
         config: EvaluationConfig,
         purpose: str,
         repetition: int,
+        deadline: RunDeadline | None = None,
     ) -> OracleScore:
         assert config.image is not None
         assert self._private_root is not None
@@ -1162,6 +1264,8 @@ class EvaluationRunner:
             image=config.image,
             docker_context=config.docker_context,
             run_id=self._run_id(case.id, config, purpose, repetition),
+            deadline_at=None if deadline is None else deadline.expires_at,
+            monotonic=self._monotonic,
         )
 
     def _fixture_snapshot(self, case: BenchmarkCase) -> CandidateSnapshot:
@@ -1653,10 +1757,14 @@ def _safe_public_pass(result: object, expected_image: str) -> bool | None:
 
 
 def _oracle_failure_category(oracle: OracleScore, expected_image: str) -> str:
+    if oracle.failure_code == "wall_time_deadline_exceeded":
+        return "budget"
     return "verification" if _oracle_checks_complete(oracle, expected_image) else "infrastructure"
 
 
 def _oracle_failure_code(oracle: OracleScore, expected_image: str) -> str:
+    if oracle.failure_code is not None:
+        return oracle.failure_code
     return (
         "oracle_failed"
         if _oracle_checks_complete(oracle, expected_image)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -78,16 +80,19 @@ class PatchProposalOrchestrator:
         manager: WorkspaceManager,
         handle: WorkspaceHandle,
         stager: PatchStager,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._dispatcher = dispatcher
         self._manager = manager
         self._handle = handle
         self._stager = stager
+        self._monotonic = monotonic
         self._agent = MultiStepAgentOrchestrator(
             provider=provider,
             registry=registry,
             dispatcher=dispatcher,
             proposal_registry=create_patch_proposal_registry(),
+            monotonic=monotonic,
         )
 
     async def run(
@@ -140,6 +145,7 @@ class PatchProposalOrchestrator:
         if integrity.changed_paths or integrity.added_paths or integrity.deleted_paths:
             raise PatchProposalWorkflowError(PatchFailure.WORKSPACE_MISMATCH)
 
+        workflow_started = self._monotonic()
         run = await self._agent.run(config)
         proposal = run.patch_proposal
         if proposal is None:
@@ -179,6 +185,16 @@ class PatchProposalOrchestrator:
                 run,
                 PatchProposalStatus.NO_PROPOSAL,
                 failure_code=outcome_codes.get(run.outcome.value, "no_proposal"),
+            )
+        workflow_elapsed = self._monotonic() - workflow_started
+        remaining = config.budget_limits.max_run_seconds - workflow_elapsed
+        if config.budget_limits.deadline_at is not None:
+            remaining = min(remaining, config.budget_limits.deadline_at - self._monotonic())
+        if remaining <= 0:
+            return PatchProposalWorkflowResult(
+                run,
+                PatchProposalStatus.PARTIAL,
+                failure_code="wall_time_deadline_exceeded",
             )
         baseline_hashes = {item.path: item.sha256 for item in self._handle.baseline.files}
         if any(
@@ -237,6 +253,16 @@ class PatchProposalOrchestrator:
             await asyncio.sleep(0)
         except asyncio.CancelledError:
             return PatchProposalWorkflowResult(run, PatchProposalStatus.CANCELLED, cancelled=True)
+
+        remaining = config.budget_limits.max_run_seconds - (self._monotonic() - workflow_started)
+        if config.budget_limits.deadline_at is not None:
+            remaining = min(remaining, config.budget_limits.deadline_at - self._monotonic())
+        if remaining <= 0:
+            return PatchProposalWorkflowResult(
+                run,
+                PatchProposalStatus.PARTIAL,
+                failure_code="wall_time_deadline_exceeded",
+            )
 
         try:
             staging = self._stager.stage(proposal)

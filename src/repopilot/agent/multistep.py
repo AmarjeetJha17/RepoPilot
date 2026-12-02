@@ -418,12 +418,30 @@ class MultiStepAgentOrchestrator:
             except asyncio.CancelledError as error:
                 cancel(error)
             except TimeoutError:
-                if deadline_limited and timeout_scope.expired():
+                if (
+                    config.budget_limits.deadline_at is not None
+                    and timeout_scope.expired()
+                    and budget.remaining_seconds <= 0
+                ):
+                    deadline_reason = BudgetReasonCode.WALL_TIME_DEADLINE_EXCEEDED
                     return finish(
                         MultiStepOutcome.LIMIT_EXCEEDED,
                         RunStatus.PARTIAL,
-                        BudgetReasonCode.RUN_DEADLINE_EXCEEDED.value,
-                        budget_code=BudgetReasonCode.RUN_DEADLINE_EXCEEDED,
+                        deadline_reason.value,
+                        budget_code=deadline_reason,
+                    )
+                if deadline_limited and timeout_scope.expired():
+                    deadline_reason = (
+                        BudgetReasonCode.WALL_TIME_DEADLINE_EXCEEDED
+                        if config.budget_limits.deadline_at is not None
+                        and budget.remaining_seconds <= 0
+                        else BudgetReasonCode.RUN_DEADLINE_EXCEEDED
+                    )
+                    return finish(
+                        MultiStepOutcome.LIMIT_EXCEEDED,
+                        RunStatus.PARTIAL,
+                        deadline_reason.value,
+                        budget_code=deadline_reason,
                     )
                 return finish(
                     MultiStepOutcome.PROVIDER_ERROR,

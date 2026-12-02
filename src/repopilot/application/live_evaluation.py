@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -200,7 +201,11 @@ def claim_live_authorization_once(
     *,
     state_root: Path | None = None,
 ) -> None:
-    """Atomically consume a run grant before provider construction or paid I/O."""
+    """Atomically and durably consume a run grant before provider construction or live I/O.
+
+    POSIX local filesystems that honor file and directory ``fsync`` are required. A
+    persistence error leaves the claim in place because its durable state is uncertain.
+    """
     if not isinstance(authorization, LiveEvaluationAuthorization):
         raise TypeError("authorization must be a validated live-evaluation contract")
     if state_root is None:
@@ -211,16 +216,120 @@ def claim_live_authorization_once(
         else:
             base = Path.home() / ".local" / "state"
         state_root = base / "repopilot" / "live-evaluation-claims"
-    state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name == "posix" and stat.S_IMODE(state_root.stat().st_mode) & 0o077:
+    if os.name != "posix":
+        raise OSError("authorization_claim_durability_unsupported")
+    if not state_root.is_absolute():
+        raise ValueError("authorization_claim_store_path_invalid")
+    _ensure_claim_store_directory(state_root)
+    root_stat = state_root.stat(follow_symlinks=False)
+    if (
+        state_root.is_symlink()
+        or stat.S_IMODE(root_stat.st_mode) & 0o077
+        or root_stat.st_uid != os.geteuid()
+    ):
         raise ValueError("authorization_claim_store_permissions_too_broad")
+    _require_local_claim_filesystem(state_root)
     identity = str(authorization.run_id).encode()
-    claim = state_root / (hashlib.sha256(identity).hexdigest() + ".claimed")
+    claim_name = hashlib.sha256(identity).hexdigest() + ".claimed"
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_descriptor = os.open(state_root, directory_flags)
     try:
-        descriptor = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as error:
-        raise ValueError("live_authorization_replayed") from error
-    try:
-        os.fsync(descriptor)
+        opened_root = os.fstat(directory_descriptor)
+        if (
+            not stat.S_ISDIR(opened_root.st_mode)
+            or stat.S_IMODE(opened_root.st_mode) & 0o077
+            or opened_root.st_uid != os.geteuid()
+            or (opened_root.st_dev, opened_root.st_ino) != (root_stat.st_dev, root_stat.st_ino)
+        ):
+            raise ValueError("authorization_claim_store_changed")
+        try:
+            descriptor = os.open(
+                claim_name,
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=directory_descriptor,
+            )
+        except FileExistsError as error:
+            raise ValueError("live_authorization_replayed") from error
+        try:
+            claim_stat = os.fstat(descriptor)
+            if not stat.S_ISREG(claim_stat.st_mode) or claim_stat.st_uid != os.geteuid():
+                raise OSError("authorization_claim_file_invalid")
+            os.fchmod(descriptor, 0o600)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.fsync(directory_descriptor)
     finally:
-        os.close(descriptor)
+        os.close(directory_descriptor)
+
+
+def _require_local_claim_filesystem(state_root: Path) -> None:
+    """Require a recognized persistent local Linux filesystem for durable replay claims."""
+    if not Path("/proc/self/mountinfo").is_file():
+        raise OSError("authorization_claim_filesystem_unverified")
+    resolved = state_root.resolve(strict=True)
+    selected: tuple[int, str] | None = None
+    for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        try:
+            separator = fields.index("-")
+            mount_point = Path(fields[4].replace("\\040", " ")).resolve()
+            filesystem = fields[separator + 1].lower()
+        except (ValueError, IndexError):
+            continue
+        try:
+            resolved.relative_to(mount_point)
+        except ValueError:
+            continue
+        depth = len(mount_point.parts)
+        if selected is None or depth > selected[0]:
+            selected = (depth, filesystem)
+    if selected is None or selected[1] not in {
+        "ext2",
+        "ext3",
+        "ext4",
+        "xfs",
+        "btrfs",
+        "zfs",
+        "f2fs",
+        "ntfs3",
+    }:
+        raise OSError("authorization_claim_store_not_local")
+
+
+def _ensure_claim_store_directory(state_root: Path) -> None:
+    """Create missing private store directories and sync each new directory entry."""
+    missing: list[Path] = []
+    current = state_root
+    while not current.exists():
+        missing.append(current)
+        parent = current.parent
+        if parent == current:
+            raise OSError("authorization_claim_store_path_invalid")
+        current = parent
+    if current.is_symlink() or not current.is_dir():
+        raise ValueError("authorization_claim_store_path_invalid")
+    parent_stat = current.stat(follow_symlinks=False)
+    if parent_stat.st_uid != os.geteuid() or stat.S_IMODE(parent_stat.st_mode) & 0o022:
+        raise ValueError("authorization_claim_store_permissions_too_broad")
+    for directory in reversed(missing):
+        with suppress(FileExistsError):
+            directory.mkdir(mode=0o700)
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("authorization_claim_store_path_invalid")
+        directory_stat = directory.stat(follow_symlinks=False)
+        if directory_stat.st_uid != os.geteuid() or stat.S_IMODE(directory_stat.st_mode) & 0o077:
+            raise ValueError("authorization_claim_store_permissions_too_broad")
+        parent_descriptor = os.open(
+            directory.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            os.fsync(parent_descriptor)
+        finally:
+            os.close(parent_descriptor)

@@ -324,6 +324,14 @@ Docker daemon. The candidate file is not stored in the repository; its content i
 test-owned staged patch and never sent to a provider. This acceptance is separate from CI and makes
 no live-model success claim.
 
+Live-run deadline tests use an injected monotonic clock to exhaust the same absolute allowance
+during oracle preflight, between baseline/reference checks, before provider construction, during
+provider request budgeting, and before final scoring. Authorization claim tests include independent
+process contention and injected claim-file/directory `fsync` failures. They assert that uncertain
+claims remain on disk and that no provider workflow is entered when durable claim completion fails.
+These tests do not simulate power loss or destructive filesystem crash recovery; the production
+guarantee relies on the selected local filesystem honoring exclusive creation and `fsync`.
+
 
 The live-session contract also asserts that proposal and repair requests receive only the approved
 tool schemas and that each request's output cap is the remaining run-wide allowance. Injected

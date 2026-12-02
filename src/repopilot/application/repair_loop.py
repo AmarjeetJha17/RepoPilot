@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import difflib
 import hashlib
+import math
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from uuid import UUID
@@ -86,6 +87,7 @@ class RepairLoopConfig:
     max_event_bytes: int = _MAX_EVENT_BYTES
     test_paths: tuple[str, ...] = ()
     allowed_modification_paths: tuple[str, ...] | None = None
+    deadline_at: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("allow_staged_writes", "verification_enabled", "repair_enabled"):
@@ -145,6 +147,12 @@ class RepairLoopConfig:
             for test_path in self.test_paths
         ):
             raise ValueError("Modification paths cannot overlap trusted test targets.")
+        if self.deadline_at is not None and (
+            isinstance(self.deadline_at, bool)
+            or not isinstance(self.deadline_at, int | float)
+            or not math.isfinite(self.deadline_at)
+        ):
+            raise ValueError("Absolute run deadline must be finite.")
 
     @property
     def max_candidates(self) -> int:
@@ -377,6 +385,7 @@ class RepairLoopOrchestrator:
         stager: PatchStager,
         sandbox: SandboxRunner,
         repair_provider: ModelProvider | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._provider = provider
         self._repair_provider = repair_provider or provider
@@ -386,6 +395,7 @@ class RepairLoopOrchestrator:
         self._handle = handle
         self._stager = stager
         self._sandbox = sandbox
+        self._monotonic = monotonic
 
     async def run(
         self,
@@ -424,7 +434,13 @@ class RepairLoopOrchestrator:
         feedback_bytes_sent = 0
         verification_seconds_used = 0.0
         source_unchanged: bool | None = None
-        run_started = time.monotonic()
+        run_started = self._monotonic()
+
+        def remaining_run_seconds() -> float:
+            remaining = limits.max_run_seconds - (self._monotonic() - run_started)
+            if limits.deadline_at is not None:
+                remaining = min(remaining, limits.deadline_at - self._monotonic())
+            return max(0.0, remaining)
 
         def event(state: RepairState, attempt: int, code: str) -> None:
             nonlocal event_bytes, events_dropped
@@ -483,6 +499,14 @@ class RepairLoopOrchestrator:
                 patch_proposals_submitted=patch_proposals,
             )
 
+        if remaining_run_seconds() <= 0:
+            reason, outcome, final_state = (
+                "wall_time_deadline_exceeded",
+                RepairOutcome.PARTIAL,
+                RepairState.PARTIAL,
+            )
+            event(final_state, 0, reason)
+            return result()
         if not (limits.allow_staged_writes and limits.verification_enabled):
             reason, outcome, final_state = (
                 "verification_not_enabled",
@@ -578,6 +602,7 @@ class RepairLoopOrchestrator:
                 config.budget_limits.max_repair_attempts, limits.max_repair_attempts
             ),
             max_run_seconds=min(config.budget_limits.max_run_seconds, limits.max_run_seconds),
+            deadline_at=limits.deadline_at or config.budget_limits.deadline_at,
         )
         initial_config = replace(
             config,
@@ -590,6 +615,14 @@ class RepairLoopOrchestrator:
                 config.request_timeout_seconds, limits.request_timeout_seconds
             ),
         )
+        if remaining_run_seconds() <= 0:
+            reason, outcome, final_state = (
+                "wall_time_deadline_exceeded",
+                RepairOutcome.PARTIAL,
+                RepairState.PARTIAL,
+            )
+            event(final_state, 0, reason)
+            return result()
         final_state = RepairState.PROPOSING
         event(final_state, 0, "initial_proposal")
         try:
@@ -600,6 +633,7 @@ class RepairLoopOrchestrator:
                 manager=self._manager,
                 handle=self._handle,
                 stager=self._stager,
+                monotonic=self._monotonic,
             )
             proposed = await _await_with_cancellation(
                 workflow.run(
@@ -610,15 +644,23 @@ class RepairLoopOrchestrator:
                     allowed_paths=limits.allowed_modification_paths,
                 ),
                 cancellation,
-                max_wait_seconds=max(
-                    0.01, limits.max_run_seconds - (time.monotonic() - run_started)
-                ),
+                max_wait_seconds=remaining_run_seconds(),
             )
         except asyncio.CancelledError:
             reason, outcome, final_state = (
                 "cancelled",
                 RepairOutcome.CANCELLED,
                 RepairState.CANCELLED,
+            )
+            event(final_state, 0, reason)
+            return result()
+        except TimeoutError:
+            reason, outcome, final_state = (
+                "wall_time_deadline_exceeded"
+                if remaining_run_seconds() <= 0
+                else "provider_timeout",
+                RepairOutcome.PARTIAL,
+                RepairState.PARTIAL,
             )
             event(final_state, 0, reason)
             return result()
@@ -743,9 +785,9 @@ class RepairLoopOrchestrator:
                 )
                 event(final_state, repair_count, reason)
                 return result()
-            if time.monotonic() - run_started >= limits.max_run_seconds:
+            if remaining_run_seconds() <= 0:
                 reason, outcome, final_state = (
-                    "run_deadline_exceeded",
+                    "wall_time_deadline_exceeded",
                     RepairOutcome.PARTIAL,
                     RepairState.PARTIAL,
                 )
@@ -784,29 +826,35 @@ class RepairLoopOrchestrator:
             ):
                 if cancellation is not None and cancellation.is_set():
                     break
-                if time.monotonic() - run_started >= limits.max_run_seconds:
+                if remaining_run_seconds() <= 0:
                     break
                 verification_remaining = limits.max_verification_seconds - verification_seconds_used
                 if verification_remaining <= 0:
                     reason = "verification_timeout"
                     break
-                check_started = time.monotonic()
+                check_started = self._monotonic()
                 try:
                     check = await asyncio.wait_for(
                         self._sandbox.run(
-                            SandboxRequest(command, paths), cancellation=cancellation
+                            SandboxRequest(command, paths),
+                            cancellation=cancellation,
+                            timeout_seconds=min(verification_remaining, remaining_run_seconds()),
                         ),
                         timeout=min(
                             verification_remaining,
-                            max(0.01, limits.max_run_seconds - (time.monotonic() - run_started)),
+                            remaining_run_seconds(),
                         ),
                     )
                 except TimeoutError:
-                    verification_seconds_used += time.monotonic() - check_started
-                    reason = "verification_timeout"
+                    verification_seconds_used += self._monotonic() - check_started
+                    reason = (
+                        "wall_time_deadline_exceeded"
+                        if remaining_run_seconds() <= 0
+                        else "verification_timeout"
+                    )
                     break
                 except asyncio.CancelledError:
-                    verification_seconds_used += time.monotonic() - check_started
+                    verification_seconds_used += self._monotonic() - check_started
                     reason, outcome, final_state = (
                         "cancelled",
                         RepairOutcome.CANCELLED,
@@ -814,7 +862,7 @@ class RepairLoopOrchestrator:
                     )
                     event(final_state, repair_count, reason)
                     return result()
-                verification_seconds_used += time.monotonic() - check_started
+                verification_seconds_used += self._monotonic() - check_started
                 results.append(check)
                 checks_count += 1
                 cleanup = check.cleanup
@@ -845,6 +893,14 @@ class RepairLoopOrchestrator:
                 if check.status not in (ExecutionStatus.PASSED, ExecutionStatus.COMMAND_FAILED):
                     reason = check.status.value
                     break
+            if remaining_run_seconds() <= 0:
+                reason, outcome, final_state = (
+                    "wall_time_deadline_exceeded",
+                    RepairOutcome.PARTIAL,
+                    RepairState.PARTIAL,
+                )
+                event(final_state, repair_count, reason)
+                return result()
             check_records = tuple(
                 RepairCheckRecord(
                     item.command,
@@ -1067,6 +1123,14 @@ class RepairLoopOrchestrator:
                     )
                     event(final_state, repair_count, reason)
                     return result()
+            if remaining_run_seconds() <= 0:
+                reason, outcome, final_state = (
+                    "wall_time_deadline_exceeded",
+                    RepairOutcome.PARTIAL,
+                    RepairState.PARTIAL,
+                )
+                event(final_state, repair_count, reason)
+                return result()
             request = ModelRequest(
                 config.model,
                 (
@@ -1081,7 +1145,7 @@ class RepairLoopOrchestrator:
                 tuple(create_patch_proposal_registry().export_schemas()),
                 min(
                     limits.request_timeout_seconds,
-                    max(0.01, limits.max_run_seconds - (time.monotonic() - run_started)),
+                    remaining_run_seconds(),
                 ),
                 run_id=config.run_id,
                 workspace_binding=getattr(self._dispatcher, "disclosure_binding", None),
@@ -1110,7 +1174,7 @@ class RepairLoopOrchestrator:
                 response = await _await_with_cancellation(
                     self._repair_provider.next_action(request),
                     cancellation,
-                    max_wait_seconds=request.timeout_seconds,
+                    max_wait_seconds=min(request.timeout_seconds, remaining_run_seconds()),
                 )
             except asyncio.CancelledError:
                 reason, outcome, final_state = (
@@ -1145,7 +1209,9 @@ class RepairLoopOrchestrator:
                     error.failure_stage if isinstance(error, ModelProviderError) else None
                 )
                 reason, outcome, final_state = (
-                    "repair_provider_failed",
+                    "wall_time_deadline_exceeded"
+                    if remaining_run_seconds() <= 0
+                    else "repair_provider_failed",
                     RepairOutcome.PARTIAL,
                     RepairState.PARTIAL,
                 )
@@ -1183,6 +1249,14 @@ class RepairLoopOrchestrator:
                 output_missing_reports,
                 usage,
             )
+            if remaining_run_seconds() <= 0:
+                reason, outcome, final_state = (
+                    "wall_time_deadline_exceeded",
+                    RepairOutcome.PARTIAL,
+                    RepairState.PARTIAL,
+                )
+                event(final_state, repair_count, reason)
+                return result()
             if (
                 input_tokens_known_subtotal is not None
                 and input_tokens_known_subtotal > limits.max_input_tokens

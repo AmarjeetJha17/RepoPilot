@@ -179,6 +179,99 @@ def test_trusted_staging_gate_calls_stager_and_returns_labeled_diff() -> None:
     assert result.diff_trust == "untrusted_model_generated"
 
 
+def test_deadline_expiring_during_provider_work_blocks_late_patch_staging() -> None:
+    clock_value = 10.0
+    deadline_at = 12.0
+
+    class SlowProvider:
+        allows_repository_feedback = False
+
+        async def next_action(self, _request):
+            nonlocal clock_value
+            clock_value = deadline_at
+            return ToolCallResponse(MODEL, (PROPOSAL,), FinishReason.TOOL_CALLS)
+
+    dispatcher = _Dispatcher()
+    stager = _Stager()
+    handle = SimpleNamespace(
+        baseline=SimpleNamespace(files=(SimpleNamespace(path="src/add.py", sha256="a" * 64),))
+    )
+    workflow = PatchProposalOrchestrator(
+        provider=SlowProvider(),  # type: ignore[arg-type]
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,
+        manager=object(),
+        handle=handle,
+        stager=stager,
+        monotonic=lambda: clock_value,
+    )
+    config = MultiStepConfig(
+        "Fix addition.",
+        MODEL,
+        RUN_ID,
+        budget_limits=BudgetConfig(
+            max_model_requests=2,
+            max_run_seconds=20,
+            max_tool_calls_per_response=2,
+            max_total_tool_calls=2,
+            deadline_at=deadline_at,
+        ),
+    )
+
+    result = asyncio.run(workflow.run(config, allow_staged_writes=True))
+
+    assert result.status is PatchProposalStatus.PARTIAL
+    assert result.failure_code == "wall_time_deadline_exceeded"
+    assert stager.stage_calls == 0
+
+
+def test_deadline_expiring_during_proposal_validation_blocks_staging() -> None:
+    clock_value = 10.0
+    deadline_at = 12.0
+
+    class ExpiringStager(_Stager):
+        def validate_proposal(self, proposal):
+            nonlocal clock_value
+            result = super().validate_proposal(proposal)
+            clock_value = deadline_at
+            return result
+
+    dispatcher = _Dispatcher()
+    stager = ExpiringStager()
+    handle = SimpleNamespace(
+        baseline=SimpleNamespace(files=(SimpleNamespace(path="src/add.py", sha256="a" * 64),))
+    )
+    workflow = PatchProposalOrchestrator(
+        provider=MockModelProvider(
+            (ToolCallResponse(MODEL, (PROPOSAL,), FinishReason.TOOL_CALLS),)
+        ),
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,
+        manager=object(),
+        handle=handle,
+        stager=stager,
+        monotonic=lambda: clock_value,
+    )
+    config = MultiStepConfig(
+        "Fix addition.",
+        MODEL,
+        RUN_ID,
+        budget_limits=BudgetConfig(
+            max_model_requests=2,
+            max_run_seconds=20,
+            max_tool_calls_per_response=2,
+            max_total_tool_calls=2,
+            deadline_at=deadline_at,
+        ),
+    )
+
+    result = asyncio.run(workflow.run(config, allow_staged_writes=True))
+
+    assert result.status is PatchProposalStatus.PARTIAL
+    assert result.failure_code == "wall_time_deadline_exceeded"
+    assert stager.stage_calls == 0
+
+
 def test_workspace_or_run_mismatch_rejects_before_provider_request() -> None:
     workflow, _dispatcher, _stager, config = _workflow(bound=False)
 
