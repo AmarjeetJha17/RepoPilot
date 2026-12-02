@@ -16,7 +16,16 @@ from repopilot.application.patch_proposals import (
     PatchProposalStatus,
     PatchProposalWorkflowError,
 )
-from repopilot.providers.base import FinishReason, ModelIdentifier, ToolCallResponse
+from repopilot.providers.base import (
+    FinishReason,
+    InvalidProviderResponseError,
+    ModelIdentifier,
+    ProviderIncompleteError,
+    ProviderTimeoutError,
+    TextResponse,
+    TokenUsage,
+    ToolCallResponse,
+)
 from repopilot.providers.mock import MockModelProvider
 from repopilot.sandbox.patches import (
     DiffPreview,
@@ -211,7 +220,38 @@ def test_trusted_modification_allowlist_rejects_unlisted_proposal_before_staging
     )
 
     assert result.status is PatchProposalStatus.INVALID_PROPOSAL
-    assert result.failure_code == PatchFailure.PATH_NOT_ELIGIBLE.value
+    assert result.failure_code == "disallowed_source_path"
+    assert stager.stage_calls == 0
+
+
+def test_malformed_proposal_uses_stable_redacted_failure_code() -> None:
+    dispatcher = _Dispatcher()
+    stager = _Stager()
+    handle = SimpleNamespace(
+        baseline=SimpleNamespace(files=(SimpleNamespace(path="src/add.py", sha256="a" * 64),))
+    )
+    workflow = PatchProposalOrchestrator(
+        provider=MockModelProvider(
+            (
+                ToolCallResponse(
+                    MODEL,
+                    (ToolCall("proposal-invalid", "propose_patch", {}),),
+                    FinishReason.TOOL_CALLS,
+                ),
+            )
+        ),
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,
+        manager=object(),
+        handle=handle,
+        stager=stager,
+    )
+    config = MultiStepConfig("Fix addition.", MODEL, RUN_ID)
+
+    result = asyncio.run(workflow.run(config, allow_staged_writes=True))
+
+    assert result.status is PatchProposalStatus.NO_PROPOSAL
+    assert result.failure_code == "malformed_arguments"
     assert stager.stage_calls == 0
 
 
@@ -300,3 +340,132 @@ def test_staging_workspace_changed_before_run_fails_closed() -> None:
 
     assert caught.value.reason is PatchFailure.WORKSPACE_MISMATCH
     assert stager.stage_calls == 0
+
+
+def test_plain_text_response_is_not_reported_as_an_undifferentiated_no_proposal() -> None:
+    dispatcher = _Dispatcher()
+    stager = _Stager()
+    handle = SimpleNamespace(
+        baseline=SimpleNamespace(files=(SimpleNamespace(path="src/add.py", sha256="a" * 64),))
+    )
+    workflow = PatchProposalOrchestrator(
+        provider=MockModelProvider(
+            (TextResponse(MODEL, "I will inspect the task.", FinishReason.STOP),)
+        ),
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,
+        manager=object(),
+        handle=handle,
+        stager=stager,
+    )
+    config = MultiStepConfig(
+        "Fix addition.",
+        MODEL,
+        RUN_ID,
+        budget_limits=BudgetConfig(
+            max_model_requests=2,
+            max_run_seconds=20,
+            max_tool_calls_per_response=2,
+            max_total_tool_calls=2,
+        ),
+    )
+
+    result = asyncio.run(workflow.run(config, allow_staged_writes=True))
+
+    assert result.status is PatchProposalStatus.NO_PROPOSAL
+    assert result.failure_code == "plain_text_response"
+    assert result.run.outcome.value == "text_response"
+    assert result.run.budget_snapshot.model_requests == 1
+    assert stager.stage_calls == 0
+
+
+def test_invalid_provider_tool_output_is_classified_and_keeps_usage() -> None:
+    dispatcher = _Dispatcher()
+    stager = _Stager()
+    handle = SimpleNamespace(
+        baseline=SimpleNamespace(files=(SimpleNamespace(path="src/add.py", sha256="a" * 64),))
+    )
+    provider_error = InvalidProviderResponseError(
+        TokenUsage(input_tokens=17, output_tokens=9), failure_code="invalid_tool_call"
+    )
+    workflow = PatchProposalOrchestrator(
+        provider=MockModelProvider((provider_error,)),
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,
+        manager=object(),
+        handle=handle,
+        stager=stager,
+    )
+    config = MultiStepConfig(
+        "Fix addition.",
+        MODEL,
+        RUN_ID,
+        budget_limits=BudgetConfig(
+            max_model_requests=2,
+            max_run_seconds=20,
+            max_tool_calls_per_response=2,
+            max_total_tool_calls=2,
+        ),
+    )
+
+    result = asyncio.run(workflow.run(config, allow_staged_writes=True))
+
+    assert result.failure_code == "malformed_arguments"
+    assert result.run.outcome.value == "invalid_tool_call"
+    assert result.run.budget_snapshot.usage.input_tokens == 17
+    assert result.run.budget_snapshot.usage.output_tokens == 9
+    assert result.run.budget_snapshot.model_requests == 1
+    assert stager.stage_calls == 0
+
+
+@pytest.mark.parametrize(
+    ("provider_error", "expected_failure"),
+    [
+        (
+            ProviderIncompleteError(TokenUsage(input_tokens=17, output_tokens=9)),
+            "incomplete_response",
+        ),
+        (ProviderTimeoutError(), "provider_timeout"),
+    ],
+)
+def test_terminal_provider_failures_are_distinguished_without_retry(
+    provider_error, expected_failure: str
+) -> None:
+    dispatcher = _Dispatcher()
+    stager = _Stager()
+    handle = SimpleNamespace(
+        baseline=SimpleNamespace(files=(SimpleNamespace(path="src/add.py", sha256="a" * 64),))
+    )
+    provider = MockModelProvider((provider_error,))
+    workflow = PatchProposalOrchestrator(
+        provider=provider,
+        registry=create_readonly_tool_registry(),
+        dispatcher=dispatcher,
+        manager=object(),
+        handle=handle,
+        stager=stager,
+    )
+    config = MultiStepConfig(
+        "Fix addition.",
+        MODEL,
+        RUN_ID,
+        budget_limits=BudgetConfig(
+            max_model_requests=2,
+            max_run_seconds=20,
+            max_tool_calls_per_response=2,
+            max_total_tool_calls=2,
+        ),
+    )
+
+    result = asyncio.run(workflow.run(config, allow_staged_writes=True))
+
+    assert result.failure_code == expected_failure
+    assert result.run.budget_snapshot.model_requests == 1
+    assert provider.invocation_count == 1
+    assert stager.stage_calls == 0
+    if expected_failure == "incomplete_response":
+        assert result.run.budget_snapshot.usage.input_tokens == 17
+        assert result.run.budget_snapshot.usage.output_tokens == 9
+    else:
+        assert result.run.budget_snapshot.usage.input_tokens is None
+        assert result.run.budget_snapshot.usage.output_tokens is None

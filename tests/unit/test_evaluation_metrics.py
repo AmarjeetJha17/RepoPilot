@@ -12,6 +12,7 @@ from repopilot.evaluation.models import (
     EvaluationCaseResult,
     EvaluationMode,
     EvaluationReport,
+    LiveAttemptStatus,
     ReproducibilityMetadata,
 )
 from repopilot.evaluation.reporting import parse_report, report_json
@@ -138,6 +139,33 @@ def test_simulated_rows_cannot_enter_real_verification_denominators() -> None:
     assert metrics.public_verification_pass_rate.value is None
     assert metrics.repair_recovery_rate.denominator == 0
     assert metrics.regression_rate.denominator == 0
+
+
+def test_live_model_metrics_are_separate_from_baseline_and_scripted_populations() -> None:
+    no_agent = _case("base", task=False).model_copy(
+        update={"baseline_kind": "no_agent", "provider": "none", "model": "none"}
+    )
+    scripted = _case("scripted", task=True)
+    live = _case("live", task=True, mode=EvaluationMode.LIVE_MODEL).model_copy(
+        update={
+            "baseline_kind": "live_model",
+            "live_attempt_status": LiveAttemptStatus.COMPLETED,
+            "provider": "openai",
+            "model": "exact-live-model",
+            "real_backend_used": True,
+        }
+    )
+
+    metrics = aggregate_metrics((no_agent, scripted, live))
+    populations = dict(metrics.population_task_success_rates)
+
+    assert populations["no_agent"].numerator == 0
+    assert populations["no_agent"].denominator == 1
+    assert populations["scripted_agent"].numerator == 1
+    assert populations["scripted_agent"].denominator == 1
+    assert populations["live_model"].numerator == 1
+    assert populations["live_model"].denominator == 1
+    assert metrics.task_success_rate.denominator == 1
 
 
 def test_regression_failures_stay_in_the_applicable_denominator() -> None:

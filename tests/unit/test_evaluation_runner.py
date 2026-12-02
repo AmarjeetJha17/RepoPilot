@@ -9,7 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from repopilot.evaluation.manifest import load_manifest
-from repopilot.evaluation.models import CaseStatus, EvaluationMode, SafeCheckEvidence
+from repopilot.evaluation.models import (
+    CaseStatus,
+    EvaluationMode,
+    LiveAttemptStatus,
+    SafeCheckEvidence,
+)
 from repopilot.evaluation.oracle import OracleScore
 from repopilot.evaluation.runner import (
     EvaluationConfig,
@@ -112,16 +117,48 @@ def test_real_mode_without_private_data_reports_unsupported_without_running_dock
 
 
 def test_live_model_mode_is_explicitly_not_run_and_makes_no_request() -> None:
+    def forbidden_factory(*_args: object) -> object:
+        pytest.fail("provider factory must not be called without authorization")
+
+    repository = Path(__file__).resolve().parents[2]
+    suite_root = repository / "benchmarks" / "suites" / "python-maintenance-v1"
+    suite = load_manifest(suite_root / "manifest.json", benchmark_root=suite_root / "fixtures")
+    runner = EvaluationRunner(
+        suite,
+        repo_revision="test-revision",
+        live_session_factory=forbidden_factory,  # type: ignore[arg-type]
+    )
     report = asyncio.run(
-        _runner().run(EvaluationConfig(mode=EvaluationMode.LIVE_MODEL, case_ids=("case-001",)))
+        runner.run(EvaluationConfig(mode=EvaluationMode.LIVE_MODEL, case_ids=("case-001",)))
     )
 
     assert len(report.cases) == 1
     assert report.cases[0].status is CaseStatus.LIVE_MODEL_NOT_RUN
     assert report.cases[0].task_oracle_passed is None
     assert report.cases[0].real_backend_used is False
+    assert report.cases[0].live_attempt_status is LiveAttemptStatus.NOT_RUN
     assert report.metadata.provider == "openai"
     assert report.metrics.task_success_rate.denominator == 0
+    assert report.schema_version == 3
+
+
+def test_live_report_provider_label_uses_selected_provider_without_constructing_it() -> None:
+    report = asyncio.run(
+        _runner().run(
+            EvaluationConfig(
+                mode=EvaluationMode.LIVE_MODEL,
+                case_ids=("case-001",),
+                live_provider_id="gemini",
+                live_model_id="gemini-3.5-flash-lite",
+            )
+        )
+    )
+
+    assert report.metadata.provider == "gemini"
+    assert report.metadata.model == "gemini-3.5-flash-lite"
+    assert report.cases[0].status is CaseStatus.LIVE_MODEL_NOT_RUN
+    assert report.cases[0].provider == "gemini"
+    assert report.cases[0].model == "gemini-3.5-flash-lite"
 
 
 def test_complete_failed_oracle_checks_are_verification_failures() -> None:
