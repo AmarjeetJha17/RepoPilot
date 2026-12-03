@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -51,6 +53,7 @@ class OracleScore:
     checks: tuple[SafeCheckEvidence, ...]
     real_backend_used: bool
     workspace_unchanged: bool
+    failure_code: str | None = None
 
 
 def capture_final_candidate(
@@ -118,8 +121,12 @@ async def score_candidate_with_docker(
     docker_context: DockerContext | str,
     run_id: UUID,
     temp_root: Path | None = None,
+    deadline_at: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> OracleScore:
     """Execute task and regression oracle files in a separate fixed-command Docker workspace."""
+    if deadline_at is not None and monotonic() >= deadline_at:
+        return OracleScore(False, False, (), False, True, "wall_time_deadline_exceeded")
     if not isinstance(snapshot, CandidateSnapshot):
         raise TypeError("candidate snapshot must be manager captured")
     _validate_snapshot(snapshot, case, benchmark_root)
@@ -181,11 +188,39 @@ async def score_candidate_with_docker(
                 docker_context,
                 case,
             )
-            results = []
+            results: list[ExecutionResult] = []
             for target in private_targets:
+                remaining = None if deadline_at is None else deadline_at - monotonic()
+                if remaining is not None and remaining <= 0:
+                    return OracleScore(
+                        False,
+                        False,
+                        tuple(_safe_evidence(item, snapshot.candidate_sha256) for item in results),
+                        runner.is_trusted_real_backend
+                        and all(_has_real_evidence(item, runner.image_digest) for item in results),
+                        manager.check_integrity(handle).matches_baseline,
+                        "wall_time_deadline_exceeded",
+                    )
                 results.append(
-                    await runner.run(SandboxRequest(VerificationCommand.PYTEST, (target,)))
+                    await runner.run(
+                        SandboxRequest(VerificationCommand.PYTEST, (target,)),
+                        timeout_seconds=(
+                            None
+                            if remaining is None
+                            else min(case.resource_limits.timeout_seconds, remaining)
+                        ),
+                    )
                 )
+                if deadline_at is not None and monotonic() >= deadline_at:
+                    return OracleScore(
+                        False,
+                        False,
+                        tuple(_safe_evidence(item, snapshot.candidate_sha256) for item in results),
+                        runner.is_trusted_real_backend
+                        and all(_has_real_evidence(item, runner.image_digest) for item in results),
+                        manager.check_integrity(handle).matches_baseline,
+                        "wall_time_deadline_exceeded",
+                    )
             integrity = manager.check_integrity(handle)
             workspace_unchanged = integrity.matches_baseline
             real = runner.is_trusted_real_backend and all(
@@ -208,6 +243,15 @@ async def score_candidate_with_docker(
                 and results[1].status is ExecutionStatus.PASSED
             )
             checks = tuple(_safe_evidence(item, snapshot.candidate_sha256) for item in results)
+            if deadline_at is not None and monotonic() >= deadline_at:
+                return OracleScore(
+                    False,
+                    False,
+                    checks,
+                    real,
+                    workspace_unchanged,
+                    "wall_time_deadline_exceeded",
+                )
             return OracleScore(task_passed, regression_passed, checks, real, workspace_unchanged)
         finally:
             manager.close()

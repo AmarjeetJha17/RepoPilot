@@ -44,7 +44,26 @@ class WorkspaceWriteAccess:
         max_original_bytes: int,
         max_replacement_bytes: int,
     ) -> str:
-        """Atomically replace one bounded staged file if its current content hash matches."""
+        """Serialize and atomically replace a bounded staged file after a hash check."""
+        with self._manager.synchronized(self._handle):
+            return self._replace_bytes_locked(
+                relative_path,
+                expected_sha256=expected_sha256,
+                content=content,
+                max_original_bytes=max_original_bytes,
+                max_replacement_bytes=max_replacement_bytes,
+            )
+
+    def _replace_bytes_locked(
+        self,
+        relative_path: str,
+        *,
+        expected_sha256: str,
+        content: bytes,
+        max_original_bytes: int,
+        max_replacement_bytes: int,
+    ) -> str:
+        """Replace one file while the manager-owned workspace operation lock is held."""
         if (
             type(max_original_bytes) is not int
             or not 1 <= max_original_bytes <= self._manager._limits.max_file_bytes

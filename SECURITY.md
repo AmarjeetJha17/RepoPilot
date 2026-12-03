@@ -74,6 +74,44 @@ manifest data cannot select new commands or execution capabilities. Oracle outpu
 and only complete real-container evidence can produce an independent score. Simulated runs are
 explicitly non-scoring and never claim successful verification.
 
+Phase 5.6 live evaluation is separately opt-in. A strict application authorization binds one
+run UUID, provider, exact model, suite/version/manifest digest, selected case, disclosure paths,
+Docker image digest, bounded request/token/repair/wall/spend values, concurrency one, and expiry.
+The CLI additionally requires `--execute-live` and an exact `--confirm-live-run` UUID; a provider
+key or mode selection is not consent. The no-storage OpenAI session sends `store=false`, never
+uses `previous_response_id`, and replays only the correlated conversation created by that session.
+The Gemini session requires `GEMINI_API_KEY` explicitly, disables automatic function execution and
+SDK retries, retains Gemini's opaque signed function-call turn only in memory for read continuation,
+echoes the provider function-call ID in its paired function response, and sends only the authorized
+tool declarations for each phase. Its live system instruction and
+function descriptions name the exact authorized relative path and required argument shape; runtime
+checks still enforce that scope independently. Rejected tool calls use redacted stable codes for
+unknown or disallowed functions, malformed arguments, disallowed paths, policy rejection, invalid
+continuations, and provider protocol failures. Provider request failures include a safe request-stage
+label; raw SDK error details, transcripts, and source are not logged. If a later request lacks usage,
+reports retain the known subtotal from earlier turns while marking cumulative totals and cost unknown.
+An authorized read is not dispatched unless the original model turn contains a non-empty thought
+signature; the complete typed turn is replayed unchanged because signatures may be attached to any
+part. Signatures are opaque and are never synthesized or locally re-signed.
+Gemini live evaluation pins the
+requested identity to `gemini-3.5-flash-lite`; it rejects the deprecated 2.5 alias rather than
+relying on Google's automatic routing. When present, the response `model_version` must exactly
+match the authorized model and is recorded in the case report. A missing optional version remains
+unknown. Free-tier zero token prices are valid pricing inputs, but are estimates and do not establish
+available quota or a provider-enforced spending limit.
+The run grant is atomically claimed by run UUID in a private local state directory before provider
+construction; replaying the same run UUID fails closed, even if the authorization file is replaced.
+It permits the approved source read and one proposal, followed by at most one new proposal request
+with bounded public verifier feedback when separately authorized. Hidden oracles and their results
+are scored only after final snapshot capture and never enter provider context. Injected SDK clients
+cannot be reported as real live-provider requests, and synthetic/fake sandbox evidence cannot
+satisfy real-verification predicates.
+
+Input bytes are conservatively bounded before requests and provider-reported cumulative tokens are
+checked afterward; missing usage prevents follow-up calls and leaves cost unknown. Operator pricing
+and a worst-case token estimate are safeguards, not a provider billing guarantee: final usage can
+be delayed or corrected after a request. Reports retain unknown cost as null.
+
 The receipt ledger is in-memory and instance-local. It atomically consumes a receipt at most once
 within that process, including failed or disabled apply attempts. Expired, copied/foreign, replayed,
 or manifest-changed receipts fail closed. The application coordinator retains receipts privately
@@ -226,6 +264,7 @@ cleanup behavior, not the behavior of a real Docker daemon or kernel isolation.
 - Use provider-specific outbound client only; HTTPS with verified certificates; request timeouts.
 - Before cloud model calls, warn that selected source snippets are transmitted to the configured provider. Support mock/local adapter for offline validation.
 - `OpenAIModelProvider` reads credentials through the official SDK environment mechanism, disables SDK retries, bounds requests by the caller timeout, and never logs provider payloads. Its responses are untrusted proposals; the adapter does not execute calls or bypass `PolicyEngine`. Live use sends request messages and function schemas to OpenAI and may incur API charges; routine tests use injected fake clients and make no network requests.
+- `GeminiModelProvider` uses the official `google-genai` SDK with an explicit `GEMINI_API_KEY`, disables automatic function calling and retries, and never logs provider payloads. It normalizes untrusted calls into the provider contract and does not execute them. Live use sends only explicitly approved task/source/tool content to Google and may incur API charges; routine tests use injected clients and make no network requests. Thought signatures remain opaque and are retained only in the active session to continue a tool turn.
 - Redact patterns such as API keys, bearer tokens, passwords and common private-key blocks; redaction is best-effort, so **exclude** sensitive files at source rather than trusting regex alone.
 - Tracing exports disabled by default; if enabled, explicit endpoint/configuration and content-minimized spans.
 
@@ -385,8 +424,12 @@ The repair loop is disabled unless trusted code enables staging, verification,
 and (separately) repair. It accepts one existing eligible file and retains its
 original baseline hash. A repair must name that same relative path and the exact
 current staged hash. `PatchStager.revise()` reauthorizes and verifies the entire
-staging state immediately before a compare-and-swap replacement; stale hashes,
-unrelated modifications, link substitutions, and ambiguous writes stop the run.
+staging state under a manager-owned, process-local workspace lock that remains held
+through replacement, readback, and post-write integrity verification. The writer
+shares that lock for its compare-and-swap and readback, and cleanup waits for active synchronized mutations. This coordinates cooperating operations in one process using the same
+manager; direct filesystem writers and other processes are outside this lock's
+guarantee. Stale hashes, unrelated modifications, link substitutions, and ambiguous
+writes stop the run.
 
 Only fixed Python syntax and configured trusted pytest files can run. Model
 output cannot choose a command, image, test target or Docker context. Verification
@@ -404,3 +447,61 @@ before each request. No Docker error body, host path, credential or environment
 value is included. The Phase 5.3 continuation is not resumed; each repair is a
 fresh typed `propose_patch` request. Budgets and event metadata remain bounded
 across the run.
+
+
+### Live evaluation response handling
+
+Live evaluation Responses requests require a tool call (tool_choice=required) and disable
+parallel tool calls. This constrains response shape but does not authorize any returned action:
+RepoPilot still validates every call against the run-bound read/proposal schemas and exact
+workspace scope. A response, incomplete response, or policy rejection is terminal for that
+request; ambiguous outcomes are never retried automatically. Safe outcome codes distinguish
+plain text, incomplete output, invalid tool calls, rejected scope, and provider failures.
+Provider-reported usage is retained when available; missing usage remains unknown.
+
+Gemini `generate_content` read continuations replay the original task as a user `Content`, then
+the exact model `Content` returned by the SDK, then a paired tool `Content` containing a
+`FunctionResponse` with the original function-call ID and bounded read output. The same model and
+authorized declarations are sent for that continuation. Automatic function execution and SDK
+retries are disabled. This follows the [`google-genai` manual function-calling example](https://github.com/googleapis/python-genai/blob/main/README.md#function-calling)
+while retaining the complete signed model turn required by Gemini thinking. HTTP 400 diagnostics
+map only recognized signature, call/response correlation, and tool-configuration messages to
+stable reason codes; raw provider error text is suppressed, and unknown 400s remain
+`provider_request_rejected`.
+
+
+Live evaluation uses a single session for proposal and repair turns. The session sends only the
+approved read-text and patch-proposal schemas, enforces correlated single-use tool IDs, and reduces
+each Responses max_output_tokens value to the remaining cumulative output allowance (the API
+minimum is 16). Provider output usage includes reasoning tokens. Cumulative input usage is checked
+from provider reports; because Responses has no input-token cap parameter, one in-flight request
+can exceed the configured input ceiling before RepoPilot can observe usage, after which the session
+fails closed. This token budget is not an absolute provider billing cap.
+
+### Live run deadline and authorization claim durability
+
+An authorized live run starts one monotonic wall-time deadline before live preflight. The same
+absolute deadline bounds Docker readiness, baseline and reference oracle checks, provider session
+creation and requests, staging/repair, verification, and final oracle scoring. A new operation is
+not started after expiry, and incomplete oracle evidence cannot qualify as success. Each provider,
+readiness, and verifier operation receives no more than its configured timeout or remaining run
+allowance. Owned-container removal and filesystem/resource release still run during cleanup and
+can overrun the deadline; RepoPilot does not claim a hard real-time bound on scheduler delays,
+kernel work, or cleanup.
+
+After live result assembly, the runner checks that same deadline again before recording the case.
+Expiry overrides successful task classification with `budget_exhausted`,
+`wall_time_deadline_exceeded`, and `all_required_checks_passed=false`; safe check evidence remains
+available for diagnosis. Aggregate live success metrics additionally require a completed live
+attempt, all required checks, and both task and regression oracle passes. Failed lifecycle statuses
+cannot become successes from stale oracle flags.
+
+Live authorization claims use exclusive creation in a private local state directory with mode
+0600, then synchronize new directory entries, the claim file, and its containing directory before
+provider construction. Only recognized persistent local Linux filesystem types are accepted;
+unknown, remote, and unsupported non-POSIX environments fail closed. If a
+sync or close operation fails, the possibly created claim is retained and the live run stops; an
+operator must issue a new authorization rather than infer whether the old claim persisted. The
+guarantee depends on the local filesystem and storage stack honoring `fsync`; it cannot cover
+hardware/cache failures or filesystem implementations that misreport durable writes. Claims are
+atomic across cooperating processes on filesystems that provide POSIX exclusive-create semantics.

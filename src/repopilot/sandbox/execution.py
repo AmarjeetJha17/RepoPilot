@@ -313,9 +313,24 @@ class SandboxRunner:
         request: SandboxRequest,
         *,
         cancellation: asyncio.Event | None = None,
+        timeout_seconds: float | None = None,
     ) -> ExecutionResult:
         """Run an authorized fixed command; always clean an owned container."""
         started = time.monotonic()
+        if timeout_seconds is not None and (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, int | float)
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("Per-operation timeout must be positive.")
+        operation_allowance = min(
+            self._limits.timeout_seconds,
+            float(timeout_seconds) if timeout_seconds is not None else self._limits.timeout_seconds,
+        )
+        enforce_overall_timeout = timeout_seconds is not None
+        operation_deadline = (
+            started + operation_allowance if enforce_overall_timeout else float("inf")
+        )
         execution_id = str(uuid4())
         status = ExecutionStatus.INFRASTRUCTURE_ERROR
         exit_code: int | None = None
@@ -351,50 +366,76 @@ class SandboxRunner:
                     self._limits,
                 )
                 container_id = await asyncio.wait_for(
-                    self._backend.create(spec), timeout=CONTAINER_SETUP_TIMEOUT_SECONDS
+                    self._backend.create(spec),
+                    timeout=(
+                        min(CONTAINER_SETUP_TIMEOUT_SECONDS, operation_allowance)
+                        if enforce_overall_timeout
+                        else CONTAINER_SETUP_TIMEOUT_SECONDS
+                    ),
                 )
                 container_created = True
-                if cancellation is not None and cancellation.is_set():
+                remaining_allowance = operation_deadline - time.monotonic()
+                if remaining_allowance <= 0:
+                    status = ExecutionStatus.TIMED_OUT
+                    timeout_phase = ExecutionTimeoutPhase.CONTAINER_SETUP
+                elif cancellation is not None and cancellation.is_set():
                     status = ExecutionStatus.CANCELLED
                 elif not self._integrity_is_eligible():
                     status = ExecutionStatus.DENIED
                 else:
                     active_timeout_phase = ExecutionTimeoutPhase.BACKEND_OPERATION
-                    operation_timeout = (
-                        CONTAINER_STARTUP_TIMEOUT_SECONDS
-                        + self._limits.timeout_seconds
-                        + _EXECUTION_REPORTING_GRACE_SECONDS
-                    )
-                    operation = asyncio.create_task(
-                        self._backend.execute(
-                            container_id, self._limits.timeout_seconds, self._limits.output_bytes
-                        )
-                    )
-                    if cancellation is None:
-                        outcome = await asyncio.wait_for(operation, operation_timeout)
+                    remaining_allowance = operation_deadline - time.monotonic()
+                    if remaining_allowance <= 0:
+                        status = ExecutionStatus.TIMED_OUT
+                        timeout_phase = ExecutionTimeoutPhase.BACKEND_OPERATION
+                        outcome = None
                     else:
-                        cancelled = asyncio.create_task(cancellation.wait())
-                        done, _ = await asyncio.wait(
-                            {operation, cancelled},
-                            timeout=operation_timeout,
-                            return_when=asyncio.FIRST_COMPLETED,
+                        operation_timeout = (
+                            min(
+                                remaining_allowance,
+                                CONTAINER_STARTUP_TIMEOUT_SECONDS
+                                + remaining_allowance
+                                + _EXECUTION_REPORTING_GRACE_SECONDS,
+                            )
+                            if enforce_overall_timeout
+                            else CONTAINER_STARTUP_TIMEOUT_SECONDS
+                            + self._limits.timeout_seconds
+                            + _EXECUTION_REPORTING_GRACE_SECONDS
                         )
-                        if cancelled in done and cancelled.result():
-                            operation.cancel()
-                            await asyncio.gather(operation, return_exceptions=True)
-                            cancelled.cancel()
-                            status = ExecutionStatus.CANCELLED
-                            outcome = None
-                        elif operation not in done:
-                            operation.cancel()
-                            await asyncio.gather(operation, return_exceptions=True)
-                            cancelled.cancel()
-                            status = ExecutionStatus.TIMED_OUT
-                            timeout_phase = ExecutionTimeoutPhase.BACKEND_OPERATION
-                            outcome = None
+                        operation = asyncio.create_task(
+                            self._backend.execute(
+                                container_id,
+                                min(self._limits.timeout_seconds, remaining_allowance)
+                                if enforce_overall_timeout
+                                else self._limits.timeout_seconds,
+                                self._limits.output_bytes,
+                            )
+                        )
+                        if cancellation is None:
+                            outcome = await asyncio.wait_for(operation, operation_timeout)
                         else:
-                            cancelled.cancel()
-                            outcome = operation.result()
+                            cancelled = asyncio.create_task(cancellation.wait())
+                            done, _ = await asyncio.wait(
+                                {operation, cancelled},
+                                timeout=operation_timeout,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if cancelled in done and cancelled.result():
+                                operation.cancel()
+                                await asyncio.gather(operation, return_exceptions=True)
+                                cancelled.cancel()
+                                status = ExecutionStatus.CANCELLED
+                                outcome = None
+                            elif operation not in done:
+                                operation.cancel()
+                                await asyncio.gather(operation, return_exceptions=True)
+                                cancelled.cancel()
+                                status = ExecutionStatus.TIMED_OUT
+                                timeout_phase = ExecutionTimeoutPhase.BACKEND_OPERATION
+                                outcome = None
+                            else:
+                                cancelled.cancel()
+                                outcome = operation.result()
                     if outcome is not None:
                         real_container = outcome.real_container
                         isolation_inspected = outcome.isolation_inspected

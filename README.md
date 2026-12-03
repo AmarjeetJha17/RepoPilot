@@ -37,14 +37,38 @@ directory are warnings; it exits with status 1 only when Python is older than
 
 The offline `MockModelProvider` remains available for deterministic tests. Code
 that needs the live Responses API can explicitly instantiate
-`repopilot.providers.adapters.openai.OpenAIModelProvider`; the functional CLI
-does not select a model provider yet. The SDK reads `OPENAI_API_KEY` from the
-process environment. Keep the key outside the repository and never put it in
-source files or command output.
+`repopilot.providers.adapters.openai.OpenAIModelProvider`. Live evaluation uses
+it only when `--provider openai` is selected and a matching fresh authorization
+is supplied. The SDK reads `OPENAI_API_KEY` from the process environment. Keep
+the key outside the repository and never put it in source files or command
+output.
 
-The adapter sends the `ModelRequest` messages and function schemas to OpenAI.
-Do not send private repository content unless you have chosen to do so. API
-requests may incur charges. Normal tests, lint, type checking, and builds use
+## Gemini live evaluation adapter
+
+Phase 5.6 adds `--provider gemini` using the official `google-genai` SDK and
+`GEMINI_API_KEY`. Gemini defaults to `gemini-3.5-flash-lite` when `--model` is
+omitted; the deprecated 2.5 model is rejected rather than remapped. Provider
+selection does not authorize a request: live evaluation still requires a fresh
+Gemini-bound authorization and pricing record, explicit
+disclosure scope, `--execute-live`, and the exact confirmed run UUID. The
+adapter disables SDK retries and automatic function execution. Run
+`uv run python scripts/demo_gemini_offline.py` for the injected, no-network
+demonstration. When present, the SDK's `model_version` response field is checked
+against the exact authorized model and recorded in each case; absent identity is
+recorded as unknown. Google lists free-tier input and output token pricing for
+this model, but project eligibility and usable quota are separate and must not be
+assumed from a Free-tier label. A zero-price pricing file reports a zero local
+estimate; it is not a provider-enforced spending cap.
+
+This is an experimental evaluation path. A real Gemini 3.5 Flash-Lite read
+continuation was rejected by the provider with HTTP 400; its response body is no
+longer available, so the cause is unknown. Local injected-client and SDK
+serialization tests pass, but they do not establish provider acceptance or
+successful live task completion.
+
+The OpenAI adapter sends the `ModelRequest` messages and function schemas to
+OpenAI. Do not send private repository content unless you have chosen to do so.
+API requests may incur charges. Normal tests, lint, type checking, and builds use
 mocked responses and make no API calls.
 
 For an explicit, minimal live check, configure `OPENAI_API_KEY` and run:
@@ -87,13 +111,17 @@ External repair feedback needs a separate per-run disclosure grant. No workflow
 applies staged changes to the source repository.
 
 Phase 5.5 adds a versioned ten-case synthetic evaluation suite with separate
-private task/regression oracles, explicit static/simulated/real-Docker/live-not-run
+private task/regression oracles, explicit static/simulated/real-Docker/live-model
 modes, reproducibility metadata, and denominator-aware metrics. Run
 `uv run python scripts/run_evaluation.py --mode static` to validate the suite,
 or use `--mode offline_simulated` for the non-scoring fake-backend loop. Real
 Docker evaluation is a separate opt-in requiring a local pre-provisioned,
-digest-pinned image; it never pulls an image. Live-model evaluation is not run
-and makes no provider request in this phase. See
+digest-pinned image; it never pulls an image. Live-model evaluation remains
+disabled by default. It requires an external exact-run authorization, current
+operator pricing, explicit execution opt-in, exact UUID confirmation, a local
+digest-pinned image, external private oracle data, API credentials, and ready
+rootless Docker. The CLI dry run validates scope and estimated token cost
+without provider or Docker execution. See
 [`docs/evaluation-framework.md`](docs/evaluation-framework.md).
 
 Run the offline repair demonstration with `uv run python scripts/demo_repair_loop.py`.

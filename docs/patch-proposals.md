@@ -59,17 +59,24 @@ to routine events or sent back to the provider.
 
 The stored OpenAI read session permits only the exact trusted read-only schemas plus the proposal
 schema and sends only `repo_read_text` and `propose_patch`. A proposal terminates that continuation;
-RepoPilot does not send the staged file, diff, or failure diagnostic back to OpenAI. Repository
-disclosure still requires the trusted Phase 5.2 grant. The offline demonstration uses deterministic
-mock responses and makes no network or Docker calls.
+the Phase 5.2 stored session does not send the staged file, diff, or failure diagnostic back to
+OpenAI. Repository disclosure still requires the trusted Phase 5.2 grant. Phase 5.6 live evaluation
+uses a distinct no-storage session under an exact-run disclosure grant. It can send bounded
+candidate source and public-verification feedback for one eligible repair; it never sends private
+oracle output. The offline demonstrations use injected or deterministic mock responses and make no
+paid network request.
 
 Linux descriptor-relative filesystem protections are available only on supported Linux workspaces;
 native Windows skips do not verify those guarantees. Phase 5.4 adds an explicitly enabled bounded
 repair workflow in `RepairLoopOrchestrator`. It stages one initial proposal and at most two repairs
 for that same file. Each repair is a fresh provider request with exactly one typed proposal and must
 use the current staged hash; `PatchStager.revise()` retains the original baseline and uses a
-descriptor-relative compare-and-swap write. Stale hashes and any unrelated staged changes stop the
-loop.
+descriptor-relative compare-and-swap write. The manager-owned process-local workspace lock covers
+revision preflight, replacement, readback, and full integrity verification. The writer uses the same
+reentrant lock for its compare-and-swap and readback, and cleanup waits for these synchronized mutations.
+Cooperating threads using the same `WorkspaceManager` are serialized; this does not provide
+cross-process coordination or protect against direct filesystem writes that bypass the manager.
+Stale hashes and any unrelated staged changes stop the loop.
 
 Verification commands and test paths come only from trusted application configuration. The loop
 runs fixed Python syntax validation followed by pytest in the existing sandbox. `verified_checks_passed`

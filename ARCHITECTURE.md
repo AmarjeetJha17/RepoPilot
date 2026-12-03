@@ -64,9 +64,10 @@ flowchart TD
   `MultiStepAgentOrchestrator` supports bounded feedback cycles only through the fixed read-only
   dispatcher; it does not stage patches or claim verification.
 - `providers`: model I/O normalization and provider error classification; bounded retries belong
-  to the agent runtime. The OpenAI Responses adapter translates text and function-call history
-  with correlated call IDs. Its optional stored session keeps the provider response reference
-  private and gives the orchestrator a single-use continuation handle.
+  to the agent runtime. OpenAI and Gemini adapters translate typed text/function-call contracts.
+  Their live evaluation sessions enforce run-bound tool scope and give the orchestrator a
+  single-use continuation handle; Gemini retains its opaque thought-signature-bearing turn only in
+  memory while continuing a read.
 - `context`: `RepositoryIntelligence` performs read-only bounded discovery, UTF-8 excerpts,
   literal search, Python AST indexing, and deterministic context selection over a manager-issued
   staged-workspace read capability. It does not call providers or grant tool execution.
@@ -197,6 +198,21 @@ it to a real response ID and the ordered outstanding call IDs. The adapter sends
 items in the chain. The adapter never renders or persists reasoning text. Session exit,
 cancellation and ambiguous failures invalidate local continuation. Resumption after restart
 is unsupported. The ordinary OpenAI adapter retains its single-decision behavior.
+
+Phase 5.6 adds a separate live-evaluation session. It sends a bounded full
+correlated conversation with Responses storage explicitly disabled, uses a
+one-use local continuation token, and binds every request to one run, model,
+workspace, and approved source file. The initial proposal is terminal; a
+repair is a fresh, separately scoped proposal request. OpenAI and Gemini both
+use this session contract. Gemini retains the original signed function-call
+turn only in session memory to satisfy tool continuation and reconstructs the
+correlated conversation for its follow-up. The initial Gemini declarations are
+only `repo_read_text` and `propose_patch`; repair exposes only `propose_patch`.
+`EvaluationRunner`
+validates authorization and current pricing before creating this session,
+then reuses the existing staging, verification, and independent scoring
+services. Live rows use report schema version 3 and separate task metrics from
+no-agent and scripted rows. Default CLI behavior remains provider-free.
 Every request, call proposal, run duration, feedback message, total conversation, and in-memory
 event stream has a finite trusted ceiling. Runs end as `PARTIAL` for a text answer or a limit,
 `BLOCKED` for an invalid/denied call, `AWAITING_APPROVAL` if the dispatcher reports that status,

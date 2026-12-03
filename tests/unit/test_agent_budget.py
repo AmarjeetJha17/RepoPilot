@@ -104,6 +104,10 @@ def test_unknown_partial_and_zero_usage_remain_distinct() -> None:
     assert budget.usage.output_tokens is None
     assert budget.usage.reports == 3
     assert budget.usage.missing_reports == 1
+    assert budget.usage.input_tokens_known_subtotal == 4
+    assert budget.usage.output_tokens_known_subtotal == 0
+    assert budget.usage.input_missing_reports == 1
+    assert budget.usage.output_missing_reports == 2
 
 
 def test_partial_usage_preserves_only_the_known_dimension() -> None:

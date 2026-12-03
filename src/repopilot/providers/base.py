@@ -44,6 +44,36 @@ class ProviderErrorCode(StrEnum):
     MOCK_EXHAUSTED = "mock_responses_exhausted"
 
 
+class ProviderRequestStage(StrEnum):
+    """Safe lifecycle stage for one request in a provider conversation."""
+
+    INITIAL_PROPOSAL = "initial_proposal"
+    READ_CONTINUATION = "read_continuation"
+    REPAIR = "repair"
+
+
+class ProviderFailureCode(StrEnum):
+    """Stable classifications for provider-side request failures."""
+
+    REQUEST_REJECTED = "provider_request_rejected"
+    MISSING_THOUGHT_SIGNATURE = "missing_thought_signature"
+    INVALID_THOUGHT_SIGNATURE = "invalid_thought_signature"
+    MISMATCHED_FUNCTION_RESPONSE = "mismatched_function_response"
+    INVALID_TOOL_CONFIGURATION = "invalid_tool_configuration"
+
+
+class ToolCallFailureCode(StrEnum):
+    """Stable, redacted classifications for rejected provider tool calls."""
+
+    UNKNOWN_FUNCTION = "unknown_function"
+    DISALLOWED_FUNCTION = "disallowed_function"
+    MALFORMED_ARGUMENTS = "malformed_arguments"
+    DISALLOWED_SOURCE_PATH = "disallowed_source_path"
+    SCOPE_POLICY_REJECTED = "scope_policy_rejected"
+    INVALID_TOOL_CONTINUATION = "invalid_tool_continuation"
+    PROVIDER_PROTOCOL_FAILURE = "provider_protocol_failure"
+
+
 class ModelProviderError(Exception):
     """Base provider failure with a safe message and stable retry classification."""
 
@@ -51,8 +81,21 @@ class ModelProviderError(Exception):
     retryable: ClassVar[bool] = False
     safe_message: ClassVar[str] = "Model provider request failed."
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        usage: TokenUsage | None = None,
+        *,
+        failure_code: str | None = None,
+        failure_stage: ProviderRequestStage | str | None = None,
+    ) -> None:
         super().__init__(self.safe_message)
+        self.usage = usage
+        self.failure_code = failure_code
+        self.failure_stage = (
+            failure_stage.value
+            if isinstance(failure_stage, ProviderRequestStage)
+            else failure_stage
+        )
 
 
 class ProviderAuthenticationError(ModelProviderError):
@@ -110,8 +153,7 @@ class ProviderIncompleteError(ModelProviderError):
     """No completed decision was available, including when reasoning used the token cap."""
 
     def __init__(self, usage: TokenUsage | None) -> None:
-        super().__init__()
-        self.usage = usage
+        super().__init__(usage, failure_code="incomplete_response")
 
 
 @dataclass(frozen=True, slots=True)
