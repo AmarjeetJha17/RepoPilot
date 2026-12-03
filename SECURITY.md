@@ -489,6 +489,13 @@ allowance. Owned-container removal and filesystem/resource release still run dur
 can overrun the deadline; RepoPilot does not claim a hard real-time bound on scheduler delays,
 kernel work, or cleanup.
 
+After live result assembly, the runner checks that same deadline again before recording the case.
+Expiry overrides successful task classification with `budget_exhausted`,
+`wall_time_deadline_exceeded`, and `all_required_checks_passed=false`; safe check evidence remains
+available for diagnosis. Aggregate live success metrics additionally require a completed live
+attempt, all required checks, and both task and regression oracle passes. Failed lifecycle statuses
+cannot become successes from stale oracle flags.
+
 Live authorization claims use exclusive creation in a private local state directory with mode
 0600, then synchronize new directory entries, the claim file, and its containing directory before
 provider construction. Only recognized persistent local Linux filesystem types are accepted;

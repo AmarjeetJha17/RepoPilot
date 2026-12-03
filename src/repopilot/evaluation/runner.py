@@ -598,6 +598,7 @@ class EvaluationRunner:
         )
         if deadline is not None:
             result = result.model_copy(update={"wall_time_seconds": deadline.elapsed_seconds})
+        result = _finalize_live_case_result(result, deadline)
         records.append(result)
 
     def _select_cases(self, config: EvaluationConfig) -> tuple[BenchmarkCase, ...]:
@@ -1787,6 +1788,47 @@ def _oracle_failure_category(oracle: OracleScore, expected_image: str) -> str:
     if oracle.failure_code == "wall_time_deadline_exceeded":
         return "budget"
     return "verification" if _oracle_checks_complete(oracle, expected_image) else "infrastructure"
+
+
+def _finalize_live_case_result(
+    result: EvaluationCaseResult, deadline: RunDeadline | None
+) -> EvaluationCaseResult:
+    """Make the authoritative live success decision after per-case result assembly."""
+    if result.mode is not EvaluationMode.LIVE_MODEL or deadline is None:
+        return result
+    if deadline.expired:
+        return result.model_copy(
+            update={
+                "live_attempt_status": LiveAttemptStatus.BUDGET_EXHAUSTED,
+                "failure_category": "budget",
+                "failure_code": "wall_time_deadline_exceeded",
+                "task_oracle_passed": False,
+                "all_required_checks_passed": False,
+            }
+        )
+    success_eligible = (
+        result.status is CaseStatus.COMPLETED
+        and result.live_attempt_status is LiveAttemptStatus.COMPLETED
+        and result.failure_code is None
+        and result.failure_category is None
+        and result.all_required_checks_passed is True
+        and result.oracle_evaluated
+        and result.regression_applicable
+        and result.task_oracle_passed is True
+        and result.regression_oracle_passed is True
+        and result.source_unchanged is True
+    )
+    if success_eligible or result.live_attempt_status is not LiveAttemptStatus.COMPLETED:
+        return result
+    return result.model_copy(
+        update={
+            "live_attempt_status": LiveAttemptStatus.FAILED,
+            "failure_category": "verification",
+            "failure_code": "verification_not_complete",
+            "task_oracle_passed": False,
+            "all_required_checks_passed": False,
+        }
+    )
 
 
 def _oracle_failure_code(oracle: OracleScore, expected_image: str) -> str:

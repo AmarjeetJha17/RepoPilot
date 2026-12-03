@@ -168,6 +168,68 @@ def test_live_model_metrics_are_separate_from_baseline_and_scripted_populations(
     assert metrics.task_success_rate.denominator == 1
 
 
+@pytest.mark.parametrize(
+    ("case_status", "attempt_status", "all_required", "failure_category"),
+    [
+        (CaseStatus.COMPLETED, LiveAttemptStatus.BUDGET_EXHAUSTED, True, "budget"),
+        (CaseStatus.FAILED, LiveAttemptStatus.FAILED, True, "verification"),
+        (CaseStatus.INTERRUPTED, LiveAttemptStatus.CANCELLED, True, "cancelled"),
+        (CaseStatus.COMPLETED, LiveAttemptStatus.STARTED, True, None),
+        (CaseStatus.COMPLETED, LiveAttemptStatus.COMPLETED, False, None),
+        (CaseStatus.FAILED, LiveAttemptStatus.FAILED, True, "blocked"),
+    ],
+    ids=["budget-exhausted", "failed", "cancelled", "incomplete", "checks-incomplete", "blocked"],
+)
+def test_live_population_does_not_count_ineligible_outcomes_as_success(
+    case_status: CaseStatus,
+    attempt_status: LiveAttemptStatus,
+    all_required: bool,
+    failure_category: str | None,
+) -> None:
+    live = _case("live-ineligible", task=True, regression=True, mode=EvaluationMode.LIVE_MODEL)
+    live = live.model_copy(
+        update={
+            "status": case_status,
+            "baseline_kind": "live_model",
+            "live_attempt_status": attempt_status,
+            "provider": "openai",
+            "model": "exact-live-model",
+            "real_backend_used": True,
+            "all_required_checks_passed": all_required,
+            "failure_category": failure_category,
+        }
+    )
+
+    metrics = aggregate_metrics((live,))
+    live_rate = dict(metrics.population_task_success_rates)["live_model"]
+
+    assert live_rate.numerator == 0
+    assert live_rate.denominator == 1
+
+
+def test_live_population_requires_successful_task_and_regression_oracles() -> None:
+    task_pass_without_regression = _case(
+        "live-no-regression", task=True, regression=None, mode=EvaluationMode.LIVE_MODEL
+    ).model_copy(
+        update={
+            "baseline_kind": "live_model",
+            "live_attempt_status": LiveAttemptStatus.COMPLETED,
+            "provider": "openai",
+            "model": "exact-live-model",
+            "real_backend_used": True,
+            "all_required_checks_passed": True,
+            "regression_applicable": False,
+            "oracle_evaluated": True,
+        }
+    )
+
+    metrics = aggregate_metrics((task_pass_without_regression,))
+    live_rate = dict(metrics.population_task_success_rates)["live_model"]
+
+    assert live_rate.numerator == 0
+    assert live_rate.denominator == 1
+
+
 def test_regression_failures_stay_in_the_applicable_denominator() -> None:
     failed_regression = _case("case-001", task=False, regression=False)
 

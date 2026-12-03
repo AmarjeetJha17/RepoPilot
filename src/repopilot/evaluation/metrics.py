@@ -11,6 +11,7 @@ from repopilot.evaluation.models import (
     EvaluationCaseResult,
     EvaluationMetrics,
     EvaluationMode,
+    LiveAttemptStatus,
     MetricValue,
 )
 
@@ -70,10 +71,7 @@ def aggregate_metrics(cases: Sequence[EvaluationCaseResult]) -> EvaluationMetric
             and case.oracle_evaluated
             and case.task_oracle_passed is not None
         )
-        population_success = sum(
-            case.task_oracle_passed is True and case.regression_oracle_passed is not False
-            for case in rows
-        )
+        population_success = sum(_population_success(case, name) for case in rows)
         populations.append((name, _rate(population_success, len(rows))))
     known_usage = tuple(
         case.token_input + case.token_output
@@ -94,6 +92,22 @@ def aggregate_metrics(cases: Sequence[EvaluationCaseResult]) -> EvaluationMetric
         attempted_cases=len(attempted),
         case_status_counts=tuple(sorted(status_counts.items())),
         population_task_success_rates=tuple(populations),
+    )
+
+
+def _population_success(case: EvaluationCaseResult, population: str) -> bool:
+    if population != "live_model":
+        return case.task_oracle_passed is True and case.regression_oracle_passed is not False
+    return (
+        case.status is CaseStatus.COMPLETED
+        and case.live_attempt_status is LiveAttemptStatus.COMPLETED
+        and case.failure_code is None
+        and case.failure_category is None
+        and case.all_required_checks_passed is True
+        and case.oracle_evaluated
+        and case.regression_applicable
+        and case.task_oracle_passed is True
+        and case.regression_oracle_passed is True
     )
 
 

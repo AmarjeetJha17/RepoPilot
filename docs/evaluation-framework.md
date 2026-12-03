@@ -87,6 +87,18 @@ populations have a `null` value; unavailable scores are not converted to
 failures or successes. A failed regression oracle remains in the applicable
 regression denominator.
 
+For the live-model success population, the denominator remains the set of attempted cases with
+trusted real-backend and complete oracle evaluation evidence. The numerator additionally requires
+a completed case and live attempt, no failure code/category, all required checks passed, and both
+task and regression oracles passed. Budget-exhausted, failed, blocked, cancelled, or incomplete
+attempts cannot contribute to the numerator; cases without complete oracle evidence remain outside
+the denominator.
+
+Live-case finalization rechecks the original run deadline after result assembly. If it has expired,
+the report records `budget_exhausted` and `wall_time_deadline_exceeded`, marks the task result and
+required checks unsuccessful, and retains safe per-check evidence for diagnosis. Historical oracle
+passes therefore cannot make an expired run eligible for success.
+
 Every case record includes its repetition index. Report metadata records the
 manifest digest, suite/version, RepoPilot revision, Python and evaluator
 versions, mode, provider/model labels, image digest when configured, seed and

@@ -498,6 +498,13 @@ def _run_final_oracle_case(
     if live:
         runner._live_session_factory = lambda *_args: FakeLiveSession()  # type: ignore[assignment]
         config = live_config
+        monkeypatch.setenv("OPENAI_API_KEY", "offline-test-placeholder")
+        monkeypatch.setattr(runner_module, "claim_live_authorization_once", lambda *_args: None)
+
+        async def ready(*_args: object) -> None:
+            return None
+
+        runner._docker_readiness = ready  # type: ignore[method-assign]
     else:
         config = EvaluationConfig(
             mode=EvaluationMode.REAL_DOCKER,
@@ -559,26 +566,66 @@ def _run_final_oracle_case(
     original_score = runner._score
 
     async def score(*args: object, **kwargs: object) -> OracleScore:
-        score_calls.append(str(args[3]))
+        purpose = str(args[3])
+        score_calls.append(purpose)
+        if purpose == "preflight-baseline":
+            return OracleScore(False, True, (), True, True)
+        if purpose == "preflight-reference":
+            return OracleScore(True, True, (), True, True)
         result = await original_score(*args, **kwargs)  # type: ignore[arg-type]
-        if scenario == "deadline_before_reporting" and args[3] == "candidate":
+        if scenario == "deadline_before_reporting" and purpose == "candidate":
             assert deadline is not None
             clock.value = deadline.expires_at
         return result
 
     runner._score = score  # type: ignore[method-assign]
-    result = asyncio.run(
-        runner._run_scripted(
-            case,
-            config,
-            0,
-            None,
-            None,
-            live_authorization=config.live_authorization if live else None,
-            live_limits=live_limits if live else None,
-            deadline=deadline,
+    original_estimated_cost = runner_module._estimated_cost
+
+    def estimated_cost(*args: object, **kwargs: object) -> Decimal | None:
+        result = original_estimated_cost(*args, **kwargs)  # type: ignore[arg-type]
+        if scenario == "during_estimated_cost":
+            assert deadline is not None
+            clock.value = deadline.expires_at
+        return result
+
+    monkeypatch.setattr(runner_module, "_estimated_cost", estimated_cost)
+
+    if live:
+        original_scripted = runner._run_scripted
+
+        async def scripted(*args: object, **kwargs: object) -> object:
+            result = await original_scripted(*args, **kwargs)  # type: ignore[arg-type]
+            if scenario == "before_final_completion_decision":
+                assert deadline is not None
+                clock.value = deadline.expires_at
+            if scenario == "incomplete_final_oracle_evidence":
+                return result.model_copy(  # type: ignore[attr-defined]
+                    update={"regression_applicable": False, "regression_oracle_passed": None}
+                )
+            return result
+
+        runner._run_scripted = scripted  # type: ignore[method-assign]
+        records = []
+        preflight = []
+        asyncio.run(
+            runner._run_live((case,), config, preflight, records, None, live_limits, deadline)
         )
-    )
+        assert preflight[0].valid is True
+        assert len(records) == 1
+        result = records[0]
+    else:
+        result = asyncio.run(
+            runner._run_scripted(
+                case,
+                config,
+                0,
+                None,
+                None,
+                live_authorization=None,
+                live_limits=None,
+                deadline=None,
+            )
+        )
     return result, clock, timeouts, deadline, case, score_calls
 
 
@@ -590,6 +637,8 @@ def _run_final_oracle_case(
         ("between_oracles", 1, 1),
         ("regression_oracle_timeout", 2, 1),
         ("deadline_before_reporting", 2, 1),
+        ("during_estimated_cost", 2, 1),
+        ("before_final_completion_decision", 2, 1),
     ],
     ids=[
         "expired-before-final-scoring",
@@ -597,6 +646,8 @@ def _run_final_oracle_case(
         "expires-between-task-and-regression",
         "expires-during-regression-oracle",
         "expires-before-success-reporting",
+        "expires-during-estimated-cost",
+        "expires-before-final-completion-decision",
     ],
 )
 def test_live_runner_never_reports_success_after_final_oracle_deadline(
@@ -614,8 +665,15 @@ def test_live_runner_never_reports_success_after_final_oracle_deadline(
     assert result.task_oracle_passed is not True
     assert result.all_required_checks_passed is False
     assert result.live_attempt_status.value == "budget_exhausted"
+    assert result.failure_category == "budget"
     assert len(timeouts) == expected_oracle_calls
-    assert len(score_calls) == expected_score_calls
+    assert score_calls.count("candidate") == expected_score_calls
+    if scenario in ("during_estimated_cost", "before_final_completion_decision"):
+        assert result.regression_oracle_passed is True
+        assert [check.status for check in result.checks[-2:]] == [
+            ExecutionStatus.PASSED.value,
+            ExecutionStatus.PASSED.value,
+        ]
     metrics = aggregate_metrics((result,))
     live_rate = dict(metrics.population_task_success_rates)["live_model"]
     assert live_rate.numerator == 0
@@ -655,3 +713,19 @@ def test_scripted_docker_scoring_without_live_deadline_is_unchanged(
     assert result.all_required_checks_passed is True
     assert result.live_attempt_status is None
     assert timeouts == [None, None]
+
+
+def test_live_runner_rejects_completed_result_with_incomplete_oracle_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    result, _clock, _timeouts, _deadline, _case, _score_calls = _run_final_oracle_case(
+        monkeypatch, tmp_path, "incomplete_final_oracle_evidence"
+    )
+
+    assert result.live_attempt_status.value == "failed"
+    assert result.failure_code == "verification_not_complete"
+    assert result.task_oracle_passed is False
+    assert result.all_required_checks_passed is False
+    metrics = aggregate_metrics((result,))
+    live_rate = dict(metrics.population_task_success_rates)["live_model"]
+    assert live_rate.numerator == 0
