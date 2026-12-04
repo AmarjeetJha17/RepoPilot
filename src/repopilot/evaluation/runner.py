@@ -976,6 +976,7 @@ class EvaluationRunner:
                         live_authorization.disclosure.allow_patch_content,
                         live_authorization.disclosure.allow_public_verification_feedback,
                         max_feedback_bytes=8_192,
+                        verification_feedback_contract="safe-verification-v1",
                     )
 
                 async def execute(provider: ModelProvider) -> RepairLoopResult:

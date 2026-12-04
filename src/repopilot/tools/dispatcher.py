@@ -130,6 +130,7 @@ class ReadOnlyToolDispatcher:
         handle: WorkspaceHandle,
         intelligence: RepositoryIntelligence,
         limits: ToolDispatchLimits | None = None,
+        allowed_paths: frozenset[str] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._registry = registry
@@ -140,6 +141,17 @@ class ReadOnlyToolDispatcher:
         self._handle = handle
         self._intelligence = intelligence
         self._limits = limits or ToolDispatchLimits()
+        if allowed_paths is not None and (
+            not isinstance(allowed_paths, frozenset)
+            or not allowed_paths
+            or any(
+                not isinstance(path, str)
+                or re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\.py", path) is None
+                for path in allowed_paths
+            )
+        ):
+            raise ValueError("Exact read scope must contain normalized source Python paths.")
+        self._allowed_paths = allowed_paths
         self._monotonic = monotonic
         self._allowlist = {item.name: item for item in readonly_tool_definitions()}
 
@@ -593,6 +605,8 @@ class ReadOnlyToolDispatcher:
                 )
                 if normalized != resource:
                     raise PathAuthorizationError(PathFailure.INVALID)
+                if self._allowed_paths is not None and resource not in self._allowed_paths:
+                    raise PathAuthorizationError(PathFailure.OUTSIDE)
 
     def _invoke(self, call: ValidatedToolCall) -> tuple[dict[str, object], bool]:
         arguments = call.arguments

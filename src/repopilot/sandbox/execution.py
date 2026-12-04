@@ -289,6 +289,10 @@ class SandboxRunner:
         """Return the pinned digest portion of the trusted image reference."""
         return self._config.image.split("@")[1]
 
+    def workspace_sha256(self) -> str:
+        """Return a digest of the current staged snapshot used to bind verifier evidence."""
+        return self._workspace_digest()
+
     @property
     def is_trusted_real_backend(self) -> bool:
         """Only the concrete Docker CLI backend can provide real-container evidence."""

@@ -37,6 +37,8 @@ def _dispatcher(
     *,
     allowed: frozenset[Capability] | None = None,
     sensitive: tuple[str, ...] = (),
+    allowed_paths: frozenset[str] | None = None,
+    registry=None,
     limits: ToolDispatchLimits | None = None,
 ) -> tuple[Path, WorkspaceManager, WorkspaceHandle, ReadOnlyToolDispatcher]:
     source, _files = create_repository(tmp_path)
@@ -44,7 +46,7 @@ def _dispatcher(
     staging.mkdir()
     manager = WorkspaceManager(temp_root=staging)
     handle = manager.prepare(source)
-    registry = create_readonly_tool_registry()
+    registry = registry or create_readonly_tool_registry()
     authorization = AuthorizationContext(
         run_id="readonly-dispatch-test",
         workspace_root=handle.staging_root,
@@ -64,6 +66,7 @@ def _dispatcher(
         manager=manager,
         handle=handle,
         intelligence=RepositoryIntelligence(manager, handle),
+        allowed_paths=allowed_paths,
         limits=limits,
     )
     return source, manager, handle, dispatcher
@@ -106,6 +109,26 @@ def test_all_four_tools_execute_and_return_real_bounded_payloads(tmp_path: Path)
         for path in source.rglob("*")
         if path.is_file()
     } == source_before
+    manager.close()
+
+
+def test_selected_file_dispatcher_denies_a_different_in_scope_file(tmp_path: Path) -> None:
+    registry = create_readonly_tool_registry(allowed_names=("repo_read_text",))
+    _source, manager, _handle, dispatcher = _dispatcher(
+        tmp_path,
+        registry=registry,
+        allowed_paths=frozenset({"pkg/__init__.py"}),
+    )
+
+    allowed = dispatcher.dispatch(
+        ToolCall("read-authorized", "repo_read_text", {"path": "pkg/__init__.py"})
+    )
+    assert allowed.status is ToolExecutionStatus.SUCCESS and allowed.executed
+
+    result = dispatcher.dispatch(ToolCall("read-other", "repo_read_text", {"path": "pkg/first.py"}))
+
+    assert result.status is ToolExecutionStatus.POLICY_DENIED
+    assert not result.executed and result.payload_json is None
     manager.close()
 
 

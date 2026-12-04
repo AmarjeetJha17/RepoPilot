@@ -34,6 +34,7 @@ from repopilot.providers.base import (
     FinishReason,
     ModelIdentifier,
     ModelProvider,
+    TokenUsage,
     ToolCallResponse,
 )
 from repopilot.providers.mock import MockModelProvider
@@ -225,6 +226,8 @@ async def run_repair_loop_demo(
     cancellation: asyncio.Event | None = None,
     trusted_test_paths: tuple[str, ...] = (_TEST,),
     repair_candidate_content: str = _FIXED,
+    response_usages: tuple[TokenUsage | None, TokenUsage | None, TokenUsage | None] | None = None,
+    require_complete_usage: bool = False,
     provider_session_factory: ProviderSessionFactory | None = None,
     provider_model: ModelIdentifier | None = None,
     score_with_private_oracle: bool = False,
@@ -305,6 +308,7 @@ async def run_repair_loop_demo(
                 selected_model = provider_model or _MODEL
                 if provider_session_factory is not None and provider_model is None:
                     raise ValueError("an exact provider model is required for injected sessions")
+                usages = response_usages or (None, None, None)
                 provider = MockModelProvider(
                     (
                         ToolCallResponse(
@@ -317,6 +321,7 @@ async def run_repair_loop_demo(
                                 ),
                             ),
                             FinishReason.TOOL_CALLS,
+                            usages[0],
                         ),
                         ToolCallResponse(
                             _MODEL,
@@ -338,6 +343,7 @@ async def run_repair_loop_demo(
                                 ),
                             ),
                             FinishReason.TOOL_CALLS,
+                            usages[1],
                         ),
                         ToolCallResponse(
                             _MODEL,
@@ -359,6 +365,7 @@ async def run_repair_loop_demo(
                                 ),
                             ),
                             FinishReason.TOOL_CALLS,
+                            usages[2],
                         ),
                     )
                 )
@@ -383,6 +390,7 @@ async def run_repair_loop_demo(
                             True,
                             True,
                             max_feedback_bytes=8192,
+                            verification_feedback_contract="safe-verification-v1",
                         )
                         if provider_session_factory is not None
                         else None
@@ -393,6 +401,7 @@ async def run_repair_loop_demo(
                             selected_model,
                             run_id,
                             allow_repository_feedback=True,
+                            require_complete_usage=require_complete_usage,
                             budget_limits=BudgetConfig(
                                 max_model_requests=4,
                                 max_run_seconds=60,
