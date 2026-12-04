@@ -57,6 +57,8 @@ Show Git-compatible diff formatting, list file count, inserted/deleted lines, an
 ### Confirmation prompt / buttons
 A CLI has **prompts rather than buttons**. Prompt format: `Apply this patch to <repo>? [y/N]`. Defaults to **No**, no approval in non-interactive mode unless specific explicit flag with constrained scope. There is no catch-all `--yes` for dangerous operations in v1.
 
+External disclosure consent is a separate prompt from patch application. It shows the exact provider/model, run ID, redacted repository identity, relative source path, disclosure categories, verification-feedback permission, and bounded request/token/time/repair values. It warns that selected task and source content will be processed externally, that secret filtering is best-effort, and that provider charges are not estimated when trusted pricing is unavailable. It requires an interactive `y`; empty, other, timed-out, interrupted, and non-TTY input deny or block. Under `--json`, the preview and prompt use stderr; stdout remains one JSON report.
+
 ### Error panel
 Show short actionable error, code, remediation hint, and redacted run ID. Use optional `--verbose` for safe diagnostic details, never secret values.
 
@@ -88,5 +90,7 @@ If a benchmark dashboard is later introduced, use a separate design decision rec
 - No ANSI escape codes appear in redirected machine output.
 - Non-interactive mode cannot silently approve live writes.
 - 80-column terminal accommodates status and confirmation content.
+- Ctrl-C reports cancellation and exits with status 130; failed or incomplete workflows use a
+  nonzero exit status and are never rendered as verified.
 
 See [CODE-STYLE.md](CODE-STYLE.md) and [SECURITY.md](SECURITY.md).

@@ -407,6 +407,16 @@ Actual command status comes from bounded Docker state inspection. Client process
 groups and owned-container removal are separate cleanup operations. Fake results
 default to no real execution evidence. Same-user bind-path races, daemon outages,
 repeated cancellation and container-runtime vulnerabilities remain limitations.
+
+### Workflow cancellation and final report
+
+Application cancellation invalidates any issued but unused disclosure grant and prevents later
+provider, repair, and verification operations. A consumed grant remains consumed. Ctrl-C exits with
+code 130. Report verification is derived only from complete real-container evidence bound to the
+final candidate digest, pinned image, workspace revision, successful cleanup, and a positive source
+integrity check; incomplete or stale evidence remains unverified. Synchronous filesystem activity,
+signal scheduling, and cleanup are cooperative and can overrun the requested deadline. No hard
+real-time interruption guarantee is made.
 Real Docker enforcement is NOT_RUN in the Windows session; see
 [operational limits and provisioning](docs/docker-verification.md).
 
@@ -505,3 +515,96 @@ operator must issue a new authorization rather than infer whether the old claim 
 guarantee depends on the local filesystem and storage stack honoring `fsync`; it cannot cover
 hardware/cache failures or filesystem implementations that misreport durable writes. Claims are
 atomic across cooperating processes on filesystems that provide POSIX exclusive-create semantics.
+
+### Phase 5.7.3 interactive disclosure consent
+
+The general CLI disclosure flow accepts only an explicitly selected OpenAI provider and exact model.
+It first prepares the existing disposable workspace and verifies that the exact relative source path
+is present in the manager-owned baseline. Approval is obtained only through a TTY prompt on stderr;
+non-TTY input, empty input, timeout, interruption, and denial do not create a grant. `--execute`, a
+configured API key, and JSON mode are not consent. JSON reports remain on stdout without prompt text.
+
+The immutable in-memory grant binds a fresh run UUID, hashed canonical repository identity, active
+workspace UUID, task SHA-256, provider/model, one exact eligible source path and its content SHA-256,
+explicit disclosure categories, verification-feedback permission, and validated request/token/time/
+repair budgets. Grant issue and consumption are owned by application code. Before issuance and
+immediately before a future request, the authority rechecks the exact request scope, active
+manager-owned workspace, staging integrity, repository identity, and current repository source digest
+against the selected baseline, then consumes the grant atomically for that process. Changed or
+unavailable scope invalidates it. The current CLI makes no provider call;
+after consent it reports `execution_unavailable` and invalidates the grant when the preflight workspace
+is cleaned up.
+
+This grant is not persisted, crash-durable, or protected against a second process. It is not a security
+boundary against hostile Python executing in the RepoPilot process. The CLI does not load credentials
+or instantiate an SDK. No trusted pricing is configured for this flow, so estimated spend is unknown
+and providers may charge. Workspace secret filtering is best-effort; operators must inspect selected
+files before consent. Provider execution, verification feedback, patch staging, repair, and Docker
+verification remain disabled here. Gemini remains unavailable in the general CLI because its real
+continuation failure is unresolved.
+
+### Phase 5.7.4 injected proposal staging
+
+The application-only `WorkflowFacade.execute_injected()` path has no production provider factory and
+is not called by the Typer CLI. It requires explicit OpenAI/model selection, zero repairs, TTY consent,
+and a matching run-bound grant. The grant is consumed against the still-active manager-owned
+workspace before the injected factory is entered. This prevents a missing/denied consent decision or
+stale scope from reaching provider construction in the trusted application flow; it does not defend
+against arbitrary hostile Python code in-process.
+
+Each model request is bound to the exact run, model, active workspace binding, source path, and source
+digest. The registry exposes only trusted `repo_read_text` and `propose_patch` schemas. Read dispatch
+has an exact one-path allowlist, and proposals must replace exactly that same path against the
+baseline digest. The existing request/tool/token/deadline and patch-size limits remain in force;
+guarded proposal runs fail closed if any successful provider response lacks complete input and
+output token usage. A provider may exceed an input token limit before its usage report arrives, and
+no provider-reported budget or estimated cost is an absolute billing cap.
+
+Only the manager-owned staging copy can be changed. The source repository is checked against its
+snapshot before reporting. The optional bounded diff is explicitly untrusted model output; known
+secret patterns are omitted from that report, though secret detection is best-effort. Without
+explicit verification, staging remains `verified=false` and `not_requested`. With verification, the
+Phase 5.7.5A boundary below applies. Estimated cost remains unknown. Persistence, source patch
+application, and general CLI provider execution are not enabled. Consent-bound repair is available
+only through the injected application workflow described below.
+
+### Phase 5.7.5A rootless verification boundary
+
+The application-only injected workflow may optionally verify a successfully staged candidate. It
+requires an exact image-reference match against trusted facade configuration, explicit rootless
+context, and one to 64 existing baseline test files under `tests/`. It uses only the existing fixed
+syntax and pytest commands through `SandboxRunner`; a separate authorization grants only
+`SANDBOXED_TEST_EXECUTION` for the same owned workspace. No image pull, custom command, Docker
+argument, dependency install, network access, source-repository write, private oracle, or provider
+feedback is allowed. The production CLI remains unable to execute provider requests.
+
+Only complete results from the concrete Docker CLI backend can be reported as verified. Fake backend
+passes are explicitly incomplete. Readiness and each check use the original run's remaining monotonic
+deadline, and expiry prevents a later check or verified outcome. Container cleanup is attempted with
+the sandbox's own bounded cleanup; event-loop scheduling, kernel work, and cleanup may overrun the
+cooperative wall-time budget. Verification proves only that the selected developer checks ran; it is
+not held-out benchmark success. Test-path eligibility relies on the workspace's baseline snapshot;
+secret filtering and defenses against hostile Python code running inside the RepoPilot process remain
+best-effort/out of scope.
+
+### Phase 5.7.5B repair feedback boundary
+
+Repair is disabled by default and is accepted only for an explicit execution request that also
+enables verification and feedback disclosure, uses a one-to-two attempt limit, and retains enough
+cumulative model requests for the initial read/proposal plus repairs. The TTY consent grant binds
+the repair flag, exact selected source, model, run/workspace identity, bounded budgets, and the fixed
+`safe-verification-v1` feedback contract. Consent to disclose the task and source alone is not
+permission to disclose verification feedback.
+
+Before each repair request, the loop confirms that complete failing evidence belongs to the current
+staged revision. Feedback contains only the approved task and candidate source plus a bounded JSON
+projection of fixed check IDs, status, safe failure category, bounded exit status, approved relative
+paths, and candidate SHA-256. Raw stdout, stderr, assertions, tracebacks, absolute paths, environment
+values, credentials, private oracle content, and unreviewed verifier output are excluded. Feedback is
+untrusted data and cannot grant tools or permissions. If the projection is incomplete or exceeds its
+byte budget, repair stops. Each new staged hash is reverified; only complete real evidence for the
+final hash can set `verified=true`. The original source remains unchanged. Request, token, repair,
+spend-estimate, and monotonic time budgets are cumulative; provider-reported usage is required for
+continuation where configured and is not an absolute billing limit. Cancellation prevents later
+operations and cleanup is attempted, but scheduling and cleanup may overrun the cooperative
+deadline. The production CLI remains unable to execute provider requests.

@@ -83,10 +83,11 @@ No success-rate target is promised until a credible baseline has been collected.
 
 ## 6. User journeys
 1. `repopilot inspect --repo ./sample-project` → validated repository map.
-2. `repopilot run --repo ./sample-project --task "Fix invalid token parsing" --dry-run` → planned tool trace, proposed diff, no workspace mutation.
-3. User reviews diff, explicitly applies patch, and allows sandbox tests.
-4. Agent reports checked outcomes and known limitations; `repopilot show <run-id>` retrieves its evidence.
-5. Maintainer runs `repopilot eval --suite benchmarks/v1` to compare configuration against baseline.
+2. `repopilot run --repo ./sample-project --task "Fix invalid token parsing" --dry-run` → local preflight and disclosure-scope preview; no provider request, generated diff or source mutation.
+3. An explicit `--execute --provider openai --model <exact-model>` request displays a TTY disclosure preview and requires a default-no approval; the current phase still stops as `execution_unavailable` without contacting a provider.
+4. User reviews a future patch, explicitly applies it, and allows sandbox tests.
+5. Agent reports checked outcomes and known limitations; `repopilot show <run-id>` retrieves its evidence.
+6. Maintainer runs `repopilot eval --suite benchmarks/v1` to compare configuration against baseline.
 
 Commands are *planned interface contracts*, not claims that they already exist.
 

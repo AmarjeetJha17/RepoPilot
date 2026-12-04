@@ -200,3 +200,9 @@ sync failures; they do not simulate destructive power loss.
 The Gemini adapter's supported SDK range starts at `google-genai` 1.75.0 and remains below 2.0;
 this is the version used for request serialization and continuation contract validation. SDK
 upgrades require rerunning the injected serialization contract suite before changing the lock.
+
+The Phase 5.7.5B developer workflow is separate from this benchmark runner. Its consent-bound
+repairs may disclose only the selected candidate source and a versioned, sanitized developer-check
+projection. Developer Docker verification is not private-oracle scoring, and no result from that
+workflow is counted as held-out benchmark evidence. The Typer CLI remains unable to execute
+provider requests.
