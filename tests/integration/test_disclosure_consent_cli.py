@@ -1,9 +1,11 @@
 import json
+import re
 import socket
 from uuid import UUID
 
 import pytest
 import typer
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from repopilot.application.cli_workflow import WorkflowFacade, WorkflowRequest
@@ -57,11 +59,30 @@ def _args(repo):
     ]
 
 
-def test_run_help_documents_explicit_provider_and_model():
-    result = runner.invoke(app, ["run", "--help"])
+def test_run_command_registers_provider_model_and_budget_options():
+    command = get_command(app).commands["run"]
+    option_names = {option for parameter in command.params for option in parameter.opts}
+
+    assert {
+        "--provider",
+        "--model",
+        "--max-requests",
+        "--max-wall-seconds",
+    } <= option_names
+
+
+def test_run_help_smoke_renders_registered_options_with_forced_color():
+    result = runner.invoke(
+        app,
+        ["run", "--help"],
+        env={"NO_COLOR": None, "FORCE_COLOR": "1"},
+        color=True,
+    )
     assert result.exit_code == 0
-    assert "--provider" in result.stdout and "--model" in result.stdout
-    assert "--max-requests" in result.stdout and "--max-wall-seconds" in result.stdout
+    help_text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout)
+    assert "Usage:" in help_text and "Options" in help_text
+    assert "--provider" in help_text and "--model" in help_text
+    assert "--max-requests" in help_text and "--max-wall-seconds" in help_text
 
 
 def test_execute_requires_explicit_provider_and_exact_model(repo):
