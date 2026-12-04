@@ -197,16 +197,6 @@ class PatchProposalOrchestrator:
                 failure_code="wall_time_deadline_exceeded",
             )
         baseline_hashes = {item.path: item.sha256 for item in self._handle.baseline.files}
-        if any(
-            baseline_hashes.get(replacement.path) != replacement.expected_sha256
-            for replacement in proposal.replacements
-        ):
-            return PatchProposalWorkflowResult(
-                run,
-                PatchProposalStatus.INVALID_PROPOSAL,
-                PatchStagingResult(PatchStagingStatus.FAILED, reason=PatchFailure.SOURCE_CHANGED),
-                failure_code=PatchFailure.SOURCE_CHANGED.value,
-            )
         if allowed_paths is not None and any(
             replacement.path not in allowed_paths for replacement in proposal.replacements
         ):
@@ -216,6 +206,16 @@ class PatchProposalOrchestrator:
                 PatchProposalStatus.INVALID_PROPOSAL,
                 PatchStagingResult(PatchStagingStatus.FAILED, reason=reason),
                 failure_code=ToolCallFailureCode.DISALLOWED_SOURCE_PATH.value,
+            )
+        if any(
+            baseline_hashes.get(replacement.path) != replacement.expected_sha256
+            for replacement in proposal.replacements
+        ):
+            return PatchProposalWorkflowResult(
+                run,
+                PatchProposalStatus.INVALID_PROPOSAL,
+                PatchStagingResult(PatchStagingStatus.FAILED, reason=PatchFailure.SOURCE_CHANGED),
+                failure_code=PatchFailure.SOURCE_CHANGED.value,
             )
         validation = self._stager.validate_proposal(proposal)
         if validation.valid and max_generated_patch_bytes is not None:

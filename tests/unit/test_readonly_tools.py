@@ -66,3 +66,19 @@ def test_all_tool_schemas_have_directory_or_resource_scope_fields() -> None:
     assert [schema["name"] for schema in schemas] == list(registry.names)
     assert all("parameters" in schema for schema in schemas)
     assert all(definition.resource_fields for definition in registry.definitions)
+
+
+def test_factory_can_export_only_a_selected_trusted_read_tool() -> None:
+    registry = create_readonly_tool_registry(allowed_names=("repo_read_text",))
+
+    assert registry.names == ("repo_read_text",)
+    assert tuple(schema["name"] for schema in registry.export_schemas()) == ("repo_read_text",)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [(), ("repo_read_text", "repo_read_text"), ("run_shell",)],
+)
+def test_factory_rejects_empty_duplicate_or_unknown_tool_subsets(names: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError):
+        create_readonly_tool_registry(allowed_names=names)

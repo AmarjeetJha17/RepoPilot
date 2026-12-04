@@ -100,6 +100,22 @@ def readonly_tool_definitions() -> tuple[ToolDefinition, ...]:
     )
 
 
-def create_readonly_tool_registry() -> ToolRegistry:
-    """Return an instance-local registry with only the four approved read tools."""
-    return ToolRegistry(readonly_tool_definitions())
+def create_readonly_tool_registry(
+    allowed_names: tuple[str, ...] | None = None,
+) -> ToolRegistry:
+    """Return an instance-local registry, optionally narrowed to trusted read tools."""
+    definitions = readonly_tool_definitions()
+    if allowed_names is None:
+        return ToolRegistry(definitions)
+    if (
+        not isinstance(allowed_names, tuple)
+        or not allowed_names
+        or len(allowed_names) != len(set(allowed_names))
+    ):
+        raise ValueError("Read tool selection must be a non-empty unique tuple.")
+    by_name = {definition.name: definition for definition in definitions}
+    try:
+        selected = tuple(by_name[name] for name in allowed_names)
+    except (KeyError, TypeError):
+        raise ValueError("Read tool selection contains an unknown tool.") from None
+    return ToolRegistry(selected)

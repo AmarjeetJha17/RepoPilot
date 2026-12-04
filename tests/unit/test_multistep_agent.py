@@ -19,6 +19,7 @@ from repopilot.providers.base import (
     ModelIdentifier,
     ModelRole,
     TextResponse,
+    TokenUsage,
     ToolCallResponse,
 )
 from repopilot.providers.mock import MockModelProvider
@@ -468,6 +469,18 @@ def test_only_registered_read_tools_are_exposed() -> None:
     assert not any("shell" in name or "docker" in name for name in orchestrator._registry.names)
 
 
+def test_orchestrator_accepts_only_a_trusted_single_tool_subset() -> None:
+    registry = create_readonly_tool_registry(allowed_names=("repo_read_text",))
+    orchestrator = MultiStepAgentOrchestrator(
+        provider=MockModelProvider((_text(),)),
+        registry=registry,
+        dispatcher=_Dispatcher(),  # type: ignore[arg-type]
+    )
+
+    assert orchestrator._registry.names == ("repo_read_text",)
+    assert tuple(schema["name"] for schema in orchestrator._schemas) == ("repo_read_text",)
+
+
 def test_run_events_are_ordered_and_do_not_store_read_contents() -> None:
     provider = MockModelProvider((_tools(READ_CALL), _text()))
     dispatcher = _Dispatcher(_result(payload=json.dumps({"text": "secret fixture text"})))
@@ -517,3 +530,23 @@ def test_provider_request_contains_untrusted_tool_role_feedback_only() -> None:
         role in {ModelRole.SYSTEM, ModelRole.USER, ModelRole.ASSISTANT, ModelRole.TOOL}
         for role in provider.request_history[1].message_roles
     )
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [None, TokenUsage(output_tokens=5), TokenUsage(input_tokens=5)],
+)
+def test_guarded_runs_stop_before_tool_use_when_usage_is_incomplete(usage) -> None:
+    provider = MockModelProvider(
+        (ToolCallResponse(MODEL, (READ_CALL,), FinishReason.TOOL_CALLS, usage=usage),)
+    )
+    dispatcher = _Dispatcher(_result())
+
+    result = asyncio.run(
+        _orchestrator(provider, dispatcher).run(_config(require_complete_usage=True))
+    )
+
+    assert result.outcome is MultiStepOutcome.LIMIT_EXCEEDED
+    assert result.run.transition_history[-1].reason_code == "usage_unavailable"
+    assert result.patch_proposal is None
+    assert dispatcher.calls == []

@@ -107,6 +107,7 @@ class MultiStepErrorCode(StrEnum):
     PROVIDER_RATE_LIMITED = "provider_rate_limited"
     PROVIDER_UNAVAILABLE = "provider_unavailable"
     INTERNAL_ERROR = "internal_error"
+    USAGE_UNAVAILABLE = "usage_unavailable"
 
 
 class MultiStepEventType(StrEnum):
@@ -128,6 +129,7 @@ class MultiStepConfig:
     model: ModelIdentifier
     run_id: UUID
     allow_repository_feedback: bool = False
+    require_complete_usage: bool = False
     budget_limits: BudgetConfig = field(
         default_factory=lambda: BudgetConfig(
             max_model_requests=4,
@@ -151,6 +153,8 @@ class MultiStepConfig:
             raise TypeError("Budget limits must be a BudgetConfig value.")
         if not isinstance(self.allow_repository_feedback, bool):
             raise TypeError("Repository feedback permission must be a boolean.")
+        if not isinstance(self.require_complete_usage, bool):
+            raise TypeError("Complete usage requirement must be a boolean.")
         limits = self.budget_limits
         if not 1 <= limits.max_model_requests <= MAX_MULTI_STEP_REQUESTS:
             raise ValueError("Model request limit exceeds the multi-step hard ceiling.")
@@ -228,10 +232,11 @@ class MultiStepAgentOrchestrator:
         clock: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] | None = None,
     ) -> None:
-        expected_definitions = readonly_tool_definitions()
-        expected = tuple(item.name for item in expected_definitions)
-        if registry.names != expected or registry.definitions != expected_definitions:
-            raise ValueError("Multi-step orchestration requires the exact read-only registry.")
+        trusted_definitions = {item.name: item for item in readonly_tool_definitions()}
+        if not registry.definitions or any(
+            trusted_definitions.get(item.name) != item for item in registry.definitions
+        ):
+            raise ValueError("Multi-step orchestration requires a trusted read-only registry.")
         if proposal_registry is not None:
             trusted_proposal_registry = create_patch_proposal_registry()
             if (
@@ -540,6 +545,17 @@ class MultiStepAgentOrchestrator:
                     RunStatus.FAILED,
                     MultiStepErrorCode.INVALID_PROVIDER_RESPONSE.value,
                     error=MultiStepErrorCode.INVALID_PROVIDER_RESPONSE,
+                )
+            if config.require_complete_usage and (
+                response.usage is None
+                or response.usage.input_tokens is None
+                or response.usage.output_tokens is None
+            ):
+                return finish(
+                    MultiStepOutcome.LIMIT_EXCEEDED,
+                    RunStatus.PARTIAL,
+                    MultiStepErrorCode.USAGE_UNAVAILABLE.value,
+                    error=MultiStepErrorCode.USAGE_UNAVAILABLE,
                 )
             if isinstance(response, ToolCallResponse):
                 try:

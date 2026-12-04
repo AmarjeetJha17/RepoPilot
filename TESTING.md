@@ -335,7 +335,61 @@ claims remain on disk and that no provider workflow is entered when durable clai
 These tests do not simulate power loss or destructive filesystem crash recovery; the production
 guarantee relies on the selected local filesystem honoring exclusive creation and `fsync`.
 
+Phase 5.7.3 consent tests use synthetic repositories and injected clocks/input. They cover immutable
+grant contents, exact run/repository/workspace/task/model/path/source-digest/category/budget binding,
+source changes both during consent and before consumption, expiry, invalidation, one-use concurrency,
+default-no/empty/timeout/interruption/non-TTY decisions,
+stdout-only JSON reports, and workspace cleanup after denial or interruption. Provider SDK and Docker
+constructors plus external socket connections are forbidden in these tests, including when an API
+key is present. Passing consent still returns `execution_unavailable`; it is not evidence of a model
+request or generated patch. No test writes authorization state to disk or invokes a provider.
+
 
 The live-session contract also asserts that proposal and repair requests receive only the approved
 tool schemas and that each request's output cap is the remaining run-wide allowance. Injected
 reasoning-token usage is counted through the Responses output-token total.
+
+Phase 5.7.4 injected proposal tests use only deterministic mock providers and synthetic repositories.
+They assert that the provider factory is entered only after grant consumption; exact model, run,
+workspace and selected-source bindings are retained; only the trusted read/proposal declarations are
+available; out-of-scope, malformed, stale, duplicate, wrong-model and provider-error cases do not
+stage a candidate; incomplete usage stops before tool dispatch; and source bytes plus temporary
+workspace cleanup remain intact. A successful staging report must remain unverified with unknown
+cost. These tests do not instantiate production SDK clients, contact providers, invoke Docker, or
+establish model quality. The public CLI remains blocked after consent.
+
+Phase 5.7.5A verification tests inject readiness and backend dependencies for routine execution.
+They check the exact rootless fixed-command sequence, approved-image binding, baseline test-target
+membership, per-operation remaining-deadline bounds, no second check after expiry, and source/workspace
+integrity. Fake successful backend results must remain `incomplete`; only the concrete Docker backend
+with complete evidence can produce `verified=true`. Failure, cancellation, timeout, cleanup failure,
+output truncation, and final-decision deadline expiry remain unverified. Reports are checked for raw
+container output and host-path leakage. An opt-in Linux acceptance test uses only a synthetic
+repository, a mock provider, and an already-present approved image; it never pulls images or contacts
+a provider. Set `REPOPILOT_RUN_INJECTED_ROOTLESS_ACCEPTANCE=1` to opt in. If rootless readiness or the
+approved image is unavailable, it skips with a safe reason. This check is separate from held-out
+benchmark acceptance and does not establish task correctness. Requested verification cannot finish
+with top-level `staged` unless complete real-container evidence passes. Check failure is reported as
+`verification_failed`, unavailable verification as `blocked`, and incomplete evidence as a non-success
+staging outcome. A local readiness cap reports `readiness_timeout`; if the original run deadline has
+expired when the timeout is classified, the result is `wall_time_deadline_exceeded`.
+
+Phase 5.7.5B repair tests bind separate feedback consent to the exact run, model, workspace,
+selected source and `safe-verification-v1` contract. Deterministic tests assert the exact bounded
+provider-visible projection and verify that injection-shaped stdout/stderr, tracebacks and absolute
+paths are excluded. They cover stale revisions, missing usage, request/repair ceilings, incomplete
+evidence, cancellation, deadline expiry, cleanup, and source integrity. The opt-in rootless
+acceptance also exercises failed verification followed by two bounded repairs and a fresh final
+verification using only the pinned, already-present image and injected deterministic provider; it
+does not contact model APIs or use private benchmark data. The CLI remains blocked from provider
+execution.
+
+Phase 5.7.6 report and cancellation regressions exercise the result mapper and actual CLI exit
+mapping. They reject verification records whose candidate digest differs from the final staged
+revision, normalize incomplete real-container evidence to unverified, and check that budget,
+verification, staging, provider, blocked, and cancelled outcomes map to non-success exit codes
+(Ctrl-C is 130). JSON is asserted to be one bounded ANSI-free object; Rich is checked with a narrow
+no-color console. A `KeyboardInterrupt` injected before grant consumption must invalidate the unused
+run grant and leave the source unchanged. These checks supplement the provider, sandbox, repair,
+cleanup, and source-integrity cancellation tests above; synchronous filesystem operations and cleanup
+remain cooperative rather than hard real-time interruptible.

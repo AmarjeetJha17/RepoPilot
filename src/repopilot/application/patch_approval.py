@@ -35,6 +35,7 @@ from repopilot.sandbox.workspace import (
     _NOFOLLOW,
     WorkspaceError,
     WorkspaceHandle,
+    WorkspaceLimits,
     WorkspaceManager,
     _is_excluded,
     _mount_points_under,
@@ -423,6 +424,31 @@ def _repository_identity(handle: WorkspaceHandle) -> tuple[str, str]:
 def repository_identity_for_handle(handle: WorkspaceHandle) -> str:
     """Return a non-secret source-root identity for trusted authorization contexts."""
     return _repository_identity(handle)[0]
+
+
+def verify_source_snapshot_for_handle(handle: WorkspaceHandle, relative_path: str) -> str:
+    """Verify one source file still matches its immutable workspace baseline digest."""
+    baseline = next(
+        (item for item in handle.baseline.files if item.path == relative_path),
+        None,
+    )
+    if baseline is None:
+        raise PatchApprovalError(ApprovalReasonCode.SCOPE_MISMATCH)
+    limits = WorkspaceLimits()
+    _verify_source_files(
+        handle,
+        {
+            relative_path: FileReplacement(
+                path=relative_path,
+                operation="replace_text",
+                expected_sha256=baseline.sha256,
+                content="",
+            )
+        },
+        limits.max_file_bytes,
+        limits.max_total_bytes,
+    )
+    return baseline.sha256
 
 
 def _verify_source_files(

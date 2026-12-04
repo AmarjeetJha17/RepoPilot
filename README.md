@@ -315,3 +315,37 @@ content, and checks that the source hash is unchanged. It does not run Docker,
 contact a provider, apply to the source repository, or independently verify the
 code. See [the patch proposal protocol](docs/patch-proposals.md) for the exact
 format and limitations.
+
+### Local CLI preflight
+
+Use `repopilot inspect --repo .` to list a bounded selection of eligible Python
+files and discovered test filenames. Git HEAD is null when unavailable.
+Use `repopilot run --repo . --task "Handle empty input" --path src/example.py`
+to preview the selected scope and limits. Dry run is the default. Both commands
+accept `--json` for stdout reporting. Preflight prepares a disposable Linux
+workspace. It makes no provider or Docker requests. Explicit `--execute`
+requires an exact provider/model and interactive disclosure consent; non-TTY use
+is blocked, and even affirmative consent still returns `execution_unavailable`.
+
+For the consent-only workflow, specify both provider and exact model:
+
+```bash
+uv run repopilot run --repo . --task "Handle empty input" --path src/example.py \
+  --execute --provider openai --model gpt-4.1-mini
+```
+
+This performs local preflight and asks for TTY-only disclosure approval. Even after approval, this
+phase reports `execution_unavailable`, sends no model request, and cleans up its temporary workspace.
+The consent grant is process-local and is not saved. `--json` keeps the machine-readable report on
+stdout and uses stderr for any interactive preview. Gemini execution is not available in this CLI.
+
+The application-only injected workflow can optionally verify a successfully staged proposal using
+fixed syntax and pytest checks in rootless Docker. It requires an exact digest-pinned image already
+approved by trusted facade configuration and a bounded tuple of existing test files. The same run
+deadline covers provider and verification work; cleanup and OS scheduling may overrun the cooperative
+deadline. Only complete real-container evidence can report `verified=true`; simulated checks remain
+incomplete. A caller may separately authorize up to two repairs and disclosure of the fixed
+`safe-verification-v1` feedback projection. Raw test output is never sent to the repair provider, and
+each repaired candidate is verified again against the same fixed checks and cumulative budgets. This
+does not enable provider execution in the CLI, apply a patch to the source repository, or establish
+held-out benchmark success.

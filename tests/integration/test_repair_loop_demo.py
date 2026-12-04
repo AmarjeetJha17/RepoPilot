@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from repopilot.application.repair_demo import run_repair_loop_demo
+from repopilot.providers.base import TokenUsage
 
 pytestmark = [
     pytest.mark.integration,
@@ -47,6 +48,24 @@ def test_failed_repair_is_classified_as_exhausted_not_infrastructure(tmp_path: P
     assert report.outcome == "repair_exhausted"
     assert report.attempt_statuses == ("verification_failed", "verification_failed")
     assert report.repair_attempts == 1
+    assert report.source_repository_unchanged is True
+
+
+def test_missing_repair_usage_stops_before_staging_a_revision(tmp_path: Path) -> None:
+    report = asyncio.run(
+        run_repair_loop_demo(
+            temp_parent=tmp_path,
+            response_usages=(TokenUsage(20, 10), TokenUsage(25, 12), None),
+            require_complete_usage=True,
+        )
+    )
+
+    assert report.outcome == "partial"
+    assert report.failure_reason == "usage_unavailable"
+    assert report.candidate_count == 1
+    assert report.repair_attempts == 1
+    assert report.provider_requests == 3
+    assert report.input_tokens is None and report.output_tokens is None
     assert report.source_repository_unchanged is True
 
 

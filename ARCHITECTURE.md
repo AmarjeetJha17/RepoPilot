@@ -432,3 +432,92 @@ untruncated output. This is evidence that those checks passed, not proof that an
 arbitrary requested behavior is correct. The offline demonstration uses a
 deterministic result synthesizer; the optional real probe requires an operator
 supplied digest and local rootless Docker readiness.
+
+## Phase 5.7.3 interactive disclosure consent
+
+`run --execute` requires an explicit OpenAI provider and exact model, performs the existing safe
+workspace preflight, and presents a TTY-only default-no disclosure preview. A strict immutable
+`DisclosureGrant` binds a fresh run UUID, the canonical repository identity, active workspace UUID,
+task digest, exact model, one eligible source path and its baseline digest, disclosure categories,
+and bounded request/token/wall/repair budgets. The grant contains no task text, source bytes,
+credentials, or absolute paths. `DisclosureGrantAuthority` tracks issue/consume/expiry/invalidation
+under a process-local lock, checks the selected source file against the current repository and
+staging snapshot before issuance, and repeats those checks immediately before a future provider
+request. It is intentionally not the benchmark-only live-evaluation authorization.
+
+The CLI currently stops as `execution_unavailable` even after affirmative consent, invalidates the
+grant when preflight cleanup ends its workspace, and sends no provider request. The grant registry
+is memory-only and does not provide crash durability or cross-process replay protection. Future
+provider execution must retain the authorized workspace and consume the grant through trusted
+application orchestration before constructing/sending the model request; CLI flags and API-key
+presence are not authorization. Gemini remains unavailable in this general CLI workflow.
+
+## Phase 5.7.4 guarded proposal staging foundation
+
+`WorkflowFacade.execute_injected()` is an application-only seam for deterministic injected-provider
+execution. It accepts only explicit OpenAI/model execution requests with zero repairs, requires the
+TTY consent decision and consumes its run-bound grant before invoking the required injected session
+factory. No production provider factory is registered and the Typer command still returns
+`execution_unavailable`. The owned workspace, canonical repository identity, selected source digest,
+run UUID, model, and workspace disclosure binding are passed through the trusted orchestration path.
+
+The run exposes the trusted `repo_read_text` and `propose_patch` declarations only. The dispatcher
+permits a read only from the selected relative source path; proposal validation/staging permits one
+same-path replacement against its original digest. The existing multistep agent and patch
+orchestrator enforce request, cumulative reported-token, wall-time, tool-call and patch-size bounds.
+Incomplete usage stops before tool dispatch. Staging changes only the disposable manager-owned
+workspace. Without optional verification, results remain `verified=false` and
+`verification=not_requested`; the bounded optional diff is marked untrusted model output. Estimated
+cost remains unknown. This seam does not enable provider execution from the CLI or imply that a
+candidate is correct.
+
+### Phase 5.7.5A injected rootless verification
+
+When verification is explicitly requested, `execute_injected()` accepts a bounded tuple of existing
+Python test files and an exact digest-pinned image reference matching trusted facade configuration.
+It checks readiness without pulling images, then creates a separate sandbox-only authorization for
+the same run and owned workspace. It runs the existing fixed syntax check against the selected source
+and pytest against only the selected test tuple. There are no user-supplied commands, Docker
+arguments, pytest expressions, resource limits, or provider feedback.
+
+Only complete evidence from the concrete rootless Docker backend for both checks can set
+`verified=true`: the pinned image and staged workspace digests match, isolation was inspected,
+commands passed without truncation, and both owned containers were removed. The source identity and
+selected modification scope are checked after each check and before reporting. A fake backend remains
+unverified. Checks share the original monotonic run deadline; cleanup and OS scheduling can overrun
+the cooperative deadline. Passing developer tests does not establish held-out task success, and the
+production CLI still cannot execute provider requests.
+
+### Phase 5.7.5B consent-bound repair
+
+Repair remains application-only and requires an explicit repair-enabled request, verification, a
+one-to-two repair limit, a sufficient cumulative request budget, and a separate run-bound grant for
+`safe-verification-v1` feedback. Generic execution consent does not authorize test feedback. The
+facade reuses `RepairLoopOrchestrator` and the existing `RunDeadline`, workspace-bound
+`PatchStager`, and rootless `SandboxRunner`; it does not add a second agent loop. Every candidate
+revision is hash-bound, only the selected source file can be revised, and the same deadline and
+request/token budgets apply to proposals and repairs.
+
+The repair provider receives the authorized task and current candidate source plus a bounded typed
+projection of fixed check IDs, pass/fail status, safe failure category, bounded exit code, approved
+relative paths, and candidate digest. Raw verifier output is never forwarded. Each repaired revision
+is verified anew; reports use only the final revision's evidence. Verification success means the
+selected developer checks passed in real rootless Docker, not that a hidden benchmark oracle passed.
+The Typer CLI still cannot enter provider execution, and cleanup/scheduling may cooperatively exceed
+the requested deadline.
+
+### Phase 5.7.6 cancellation and report finalization
+
+The injected workflow treats cancellation as terminal. Ctrl-C is surfaced as `cancelled` with CLI
+exit code 130; blocked requests exit 3, invalid input exits 2, and provider, staging, verification,
+or internal failures exit 1. Cancellation invalidates an issued but unused disclosure grant. A grant
+already consumed remains consumed, preserving one-use semantics. No additional provider request,
+repair, or verification check is started after cancellation is observed.
+
+Final verification is reportable only when the final staged candidate digest matches both required
+check records, both records are complete successful real-container executions against the same
+pinned image and workspace revision, cleanup succeeded, and source integrity passed. Staging alone
+is never verification. Incomplete or stale evidence is normalized to an unverified failure report.
+Synchronous filesystem operations, signal scheduling, and best-effort workspace/container cleanup
+are cooperative and may overrun cancellation or deadline observation; the workflow does not claim
+hard real-time interruption.
