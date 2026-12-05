@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from repopilot.application.cli_workflow import WorkflowReport
@@ -87,13 +88,18 @@ def _snapshot(directory: Path):
 
 
 def test_history_and_show_help_are_registered():
-    history = runner.invoke(app, ["history", "--help"], color=False, terminal_width=100)
-    show = runner.invoke(app, ["show", "--help"], color=False, terminal_width=100)
+    root_command = get_command(app)
+    history = root_command.get_command(None, "history")
+    show = root_command.get_command(None, "show")
 
-    assert history.exit_code == 0
-    assert "--limit" in history.stdout and "--json" in history.stdout
-    assert show.exit_code == 0
-    assert "RUN_ID" in show.stdout or "run_id" in show.stdout.casefold()
+    assert history is not None
+    assert {option for parameter in history.params for option in parameter.opts} >= {
+        "--limit",
+        "--json",
+    }
+    assert show is not None
+    assert any(parameter.name == "run_id" and parameter.required for parameter in show.params)
+    assert "--json" in {option for parameter in show.params for option in parameter.opts}
 
 
 def test_history_cancellation_returns_130_without_storage_details(monkeypatch):
