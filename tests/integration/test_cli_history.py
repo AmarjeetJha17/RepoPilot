@@ -87,8 +87,8 @@ def _snapshot(directory: Path):
 
 
 def test_history_and_show_help_are_registered():
-    history = runner.invoke(app, ["history", "--help"])
-    show = runner.invoke(app, ["show", "--help"])
+    history = runner.invoke(app, ["history", "--help"], color=False, terminal_width=100)
+    show = runner.invoke(app, ["show", "--help"], color=False, terminal_width=100)
 
     assert history.exit_code == 0
     assert "--limit" in history.stdout and "--json" in history.stdout

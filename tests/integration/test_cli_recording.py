@@ -433,7 +433,7 @@ def test_interrupted_preflight_is_not_recorded(repository, monkeypatch):
 
 
 def test_record_option_is_registered_in_run_help():
-    result = runner.invoke(app, ["run", "--help"])
+    result = runner.invoke(app, ["run", "--help"], color=False, terminal_width=100)
 
     assert result.exit_code == 0
     assert "--record" in result.stdout
