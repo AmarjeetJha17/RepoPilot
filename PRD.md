@@ -26,7 +26,7 @@ Demonstrate production-minded AI engineering for a developer's resume, GitHub, a
 | Evaluation set | >=30 held-out isolated tasks before portfolio release | Versioned task manifests |
 | Repeatability | A benchmark run can reproduce its inputs/config | Snapshot hashes + run metadata |
 | Reliability | No writes outside authorized workspace in security tests | Traversal/symlink/adversarial tests |
-| Transparency | Every run records status, steps, patch, tool outcome, model and usage where available | SQLite records and exported report |
+| Transparency | Target: every run records status, steps, patch, tool outcome, model and usage where available | SQLite records and exported report; current CLI only records an allowlisted finalized-run projection with explicit `--record`, and does not persist steps/traces |
 
 No success-rate target is promised until a credible baseline has been collected. Report failures and variance, not just best-case demos.
 
@@ -47,7 +47,7 @@ No success-rate target is promised until a credible baseline has been collected.
 | US-04 | I can allow safe tests | Tests run inside a restricted disposable workspace; timeouts and limits enforced |
 | US-05 | I can understand failure and retry | Bounded retry cap with recorded reason; no infinite loops |
 | US-06 | I can review results | Final result contains summary, changed files, checks, failures, risks, token/cost estimate |
-| US-07 | I can inspect prior runs | `history` and `show RUN_ID` expose redacted traces and diff references |
+| US-07 | I can inspect prior runs | Target: `history` and `show RUN_ID` expose redacted traces and diff references; current Phase 5.8.5 commands expose only allowlisted finalized-run metadata |
 | US-08 | I can benchmark | `eval` runs versioned tasks and emits success/latency/cost reports |
 | US-09 | I can stop a task | Ctrl-C cancels cleanly, kills sandbox job, stores interrupted status |
 
@@ -66,7 +66,14 @@ No success-rate target is promised until a credible baseline has been collected.
 
 **FR-07 — Reporting.** Human-readable Rich output plus machine-readable JSON report; distinguish `completed`, `verified`, `partial`, `blocked`, `failed`, `cancelled`.
 
-**FR-08 — Persistence.** Store runs, steps, approvals, tool results (redacted), artifact metadata, evaluations, model and usage data in local SQLite. Never persist API secrets.
+**FR-08 — Persistence (partially implemented).** The broader target is to store runs, steps, approvals, tool results (redacted), artifact metadata, evaluations, model and usage data in local SQLite. Never persist API secrets. Phase 5.8.2 implements a local backend for finalized run records, Phase 5.8.3 adds opt-in `run --record`, Phase 5.8.4 adds read-only `history` and `show`, and Phase 5.8.5 hardens storage failure and privacy boundaries. Agent steps, approvals, artifact/evaluation history, and retention remain incomplete.
+
+Phase 5.8.1 adds a typed immutable run-record projection, safe storage-result outcomes, and a
+repository protocol. Phase 5.8.2 adds SQLAlchemy/Alembic storage for that single record contract,
+with explicit initialization and read-only operations. Phase 5.8.3 wires opt-in `run --record`;
+Phase 5.8.4 adds read-only `history` and `show` commands; Phase 5.8.5 hardens initialization cleanup,
+permission revalidation, and malformed stored-row rejection. They do not expose full traces or artifacts.
+Consequently US-07 and FR-08 remain incomplete; Phase 5.8 is not complete.
 
 **FR-09 — Git support.** Read status, diff, commit hash; generate optional branch/patch artifacts. No automatic `push`, `merge`, or force operations in v1.
 

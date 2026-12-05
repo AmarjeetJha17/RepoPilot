@@ -14,14 +14,29 @@ from typer.core import TyperCommand
 from repopilot.application.cli_workflow import WorkflowFacade, WorkflowReport, WorkflowRequest
 from repopilot.application.disclosure_consent import ConsentGrantError
 from repopilot.application.inspection import inspect_repository
+from repopilot.application.run_history import (
+    HistoryOperation,
+    HistoryReadResult,
+    HistoryReadStatus,
+    RunHistoryReader,
+)
+from repopilot.application.run_recording import (
+    RecordingResult,
+    RecordingStatus,
+    RunRecordingService,
+    WorkflowRecordingOutcome,
+    WorkflowRunFailure,
+)
 from repopilot.application.services import inspect_environment
 from repopilot.context.models import IntelligenceError
 from repopilot.sandbox.workspace import WorkspaceError
 from repopilot.ui.disclosure_consent import RichDisclosureConsent
 from repopilot.ui.doctor import render_doctor
-from repopilot.ui.workflow import render_workflow
+from repopilot.ui.workflow import render_history_result, render_workflow, render_workflow_recording
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
+PERSISTENCE_ERROR_EXIT_CODE = 4
+HISTORY_NOT_FOUND_EXIT_CODE = 5
 
 
 def _version_callback(value: bool | None) -> None:
@@ -59,18 +74,56 @@ def main() -> None:
     app()
 
 
-class _Failure(BaseModel):
-    status: Literal["blocked", "failed", "cancelled"]
-    reason: Literal[
-        "invalid_input",
-        "preflight_failed",
-        "internal_error",
-        "interrupted",
-        "consent_invalidated",
-    ]
+def _recording_service_factory() -> RunRecordingService:
+    """Construct the storage service only after an explicit CLI recording request."""
+    return RunRecordingService()
 
 
-def _display(operation: Callable[[], BaseModel], as_json: bool) -> None:
+def _history_reader_factory() -> RunHistoryReader:
+    """Construct the read-only application service without opening storage."""
+    return RunHistoryReader()
+
+
+def _display_history(
+    operation: Callable[[], HistoryReadResult],
+    operation_kind: HistoryOperation,
+    as_json: bool,
+) -> None:
+    try:
+        result = operation()
+    except KeyboardInterrupt:
+        result = HistoryReadResult(operation=operation_kind, status=HistoryReadStatus.CANCELLED)
+    except Exception:
+        result = HistoryReadResult(
+            operation=operation_kind,
+            status=HistoryReadStatus.INTERNAL_STORAGE_FAILURE,
+        )
+    render_history_result(result, as_json)
+    if result.status is HistoryReadStatus.CANCELLED:
+        raise typer.Exit(130)
+    if result.status in {
+        HistoryReadStatus.INVALID_INPUT,
+        HistoryReadStatus.INVALID_LIMIT,
+        HistoryReadStatus.INVALID_UUID,
+    }:
+        raise typer.Exit(2)
+    if result.status is HistoryReadStatus.NOT_FOUND:
+        raise typer.Exit(HISTORY_NOT_FOUND_EXIT_CODE)
+    if result.status is HistoryReadStatus.DATABASE_MISSING:
+        if operation_kind is HistoryOperation.SHOW:
+            raise typer.Exit(HISTORY_NOT_FOUND_EXIT_CODE)
+        return
+    if result.status not in {HistoryReadStatus.LISTED, HistoryReadStatus.FOUND}:
+        raise typer.Exit(PERSISTENCE_ERROR_EXIT_CODE)
+
+
+def _display(
+    operation: Callable[[], BaseModel],
+    as_json: bool,
+    *,
+    record_requested: bool = False,
+    source_repository: Path | None = None,
+) -> None:
     code = 0
     report: BaseModel
     try:
@@ -89,21 +142,59 @@ def _display(operation: Callable[[], BaseModel], as_json: bool) -> None:
             }:
                 code = 1
     except ConsentGrantError:
-        report = _Failure(status="blocked", reason="consent_invalidated")
+        report = WorkflowRunFailure(status="blocked", reason="consent_invalidated")
         code = 3
     except (WorkspaceError, IntelligenceError):
-        report = _Failure(status="blocked", reason="preflight_failed")
+        report = WorkflowRunFailure(status="blocked", reason="preflight_failed")
         code = 3
     except ValueError:
-        report = _Failure(status="blocked", reason="invalid_input")
+        report = WorkflowRunFailure(status="blocked", reason="invalid_input")
         code = 2
     except KeyboardInterrupt:
-        report = _Failure(status="cancelled", reason="interrupted")
+        report = WorkflowRunFailure(status="cancelled", reason="interrupted")
         code = 130
     except Exception:
-        report = _Failure(status="failed", reason="internal_error")
+        report = WorkflowRunFailure(status="failed", reason="internal_error")
         code = 1
-    render_workflow(report, as_json)
+    if record_requested:
+        if isinstance(report, WorkflowReport):
+            try:
+                if source_repository is None:
+                    raise ValueError("source_repository_required")
+                recording = _recording_service_factory().record(report, source_repository)
+            except KeyboardInterrupt:
+                recording = RecordingResult(
+                    status=RecordingStatus.FAILED,
+                    reason="recording_interrupted",
+                    run_id=report.run_id,
+                )
+                code = 130
+            except Exception:
+                recording = RecordingResult(
+                    status=RecordingStatus.FAILED,
+                    reason="internal_storage_failure",
+                    run_id=report.run_id,
+                )
+                if code != 130:
+                    code = PERSISTENCE_ERROR_EXIT_CODE
+            if recording.status is not RecordingStatus.RECORDED:
+                if recording.reason == "recording_interrupted":
+                    code = 130
+                elif code != 130:
+                    code = PERSISTENCE_ERROR_EXIT_CODE
+            workflow_outcome: WorkflowReport | WorkflowRunFailure = report
+        else:
+            recording = RecordingResult.not_attempted()
+            workflow_outcome = (
+                report
+                if isinstance(report, WorkflowRunFailure)
+                else WorkflowRunFailure(status="failed", reason="internal_error")
+            )
+        render_workflow_recording(
+            WorkflowRecordingOutcome(workflow=workflow_outcome, recording=recording), as_json
+        )
+    else:
+        render_workflow(report, as_json)
     if code:
         raise typer.Exit(code)
 
@@ -113,10 +204,40 @@ class _WorkflowCommand(TyperCommand):
 
     def parse_args(self, ctx: _click.Context, args: list[str]) -> list[str]:
         as_json = "--json" in args
+        record_requested = "--record" in args
         try:
             return super().parse_args(ctx, args)
         except UsageError:
-            render_workflow(_Failure(status="blocked", reason="invalid_input"), as_json)
+            failure = WorkflowRunFailure(status="blocked", reason="invalid_input")
+            if record_requested:
+                render_workflow_recording(
+                    WorkflowRecordingOutcome(
+                        workflow=failure,
+                        recording=RecordingResult.not_attempted(),
+                    ),
+                    as_json,
+                )
+            else:
+                render_workflow(failure, as_json)
+            raise typer.Exit(2) from None
+
+
+class _HistoryCommand(TyperCommand):
+    """Render safe JSON/Rich results instead of raw parser values on invalid input."""
+
+    def parse_args(self, ctx: _click.Context, args: list[str]) -> list[str]:
+        as_json = "--json" in args
+        limit_requested = "--limit" in args
+        operation = (
+            HistoryOperation.HISTORY if ctx.info_name == "history" else HistoryOperation.SHOW
+        )
+        try:
+            return super().parse_args(ctx, args)
+        except UsageError:
+            status = HistoryReadStatus.INVALID_INPUT
+            if operation is HistoryOperation.HISTORY and limit_requested:
+                status = HistoryReadStatus.INVALID_LIMIT
+            render_history_result(HistoryReadResult(operation=operation, status=status), as_json)
             raise typer.Exit(2) from None
 
 
@@ -127,6 +248,34 @@ def inspect_command(
 ) -> None:
     """List eligible Python and test files from a disposable local snapshot."""
     _display(lambda: inspect_repository(repo.absolute()), as_json)
+
+
+@app.command(cls=_HistoryCommand)
+def history(
+    limit: Annotated[
+        int, typer.Option("--limit", help="Maximum recorded runs to list (1–100).")
+    ] = 10,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List previously recorded workflow reports without changing storage."""
+    _display_history(
+        lambda: _history_reader_factory().history(limit),
+        HistoryOperation.HISTORY,
+        as_json,
+    )
+
+
+@app.command(cls=_HistoryCommand)
+def show(
+    run_id: Annotated[str, typer.Argument(help="Canonical UUID of a previously recorded run.")],
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Display one previously recorded workflow report without resuming it."""
+    _display_history(
+        lambda: _history_reader_factory().show(run_id),
+        HistoryOperation.SHOW,
+        as_json,
+    )
 
 
 @app.command(cls=_WorkflowCommand)
@@ -142,6 +291,13 @@ def run(
     max_input_tokens: Annotated[int, typer.Option("--max-input-tokens")] = 12000,
     max_output_tokens: Annotated[int, typer.Option("--max-output-tokens")] = 4000,
     max_wall_seconds: Annotated[int, typer.Option("--max-wall-seconds")] = 180,
+    record: Annotated[
+        bool,
+        typer.Option(
+            "--record",
+            help="Explicitly save the finalized, privacy-minimized run report locally.",
+        ),
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Preview disclosure scope and budgets locally. Execution is unavailable."""
@@ -165,4 +321,9 @@ def run(
             )
         )
 
-    _display(prepare, as_json)
+    _display(
+        prepare,
+        as_json,
+        record_requested=record,
+        source_repository=repo.absolute(),
+    )

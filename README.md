@@ -97,7 +97,8 @@ indexing, and deterministic context selection over that staged copy. The
 original single-decision orchestrator validates and authorizes proposals but does
 not execute them. Phase 4.7 adds a separate opt-in multi-step orchestrator that
 uses the policy-enforced dispatcher for the four bounded read-only repository
-tools. Git mutation and persistence are not implemented. Phase 4.4 adds a bounded safe patch proposal/staging API for
+tools. Git mutation and agent-trace history are not implemented; finalized-run persistence is
+available only through explicit `run --record`. Phase 4.4 adds a bounded safe patch proposal/staging API for
 existing UTF-8 files in an owned staging workspace. It does not apply patches to
 the source repository or execute replacement content. Phase 5.3 adds a separate
 model-generated one-file proposal workflow with trusted opt-in staging in the
@@ -349,3 +350,32 @@ incomplete. A caller may separately authorize up to two repairs and disclosure o
 each repaired candidate is verified again against the same fixed checks and cumulative budgets. This
 does not enable provider execution in the CLI, apply a patch to the source repository, or establish
 held-out benchmark success.
+
+### Opt-in local run recording
+
+Phase 5.8.2 adds an application-layer SQLite repository for a minimized finalized run record,
+Phase 5.8.3 adds the opt-in CLI integration, and Phase 5.8.5 hardens storage initialization and
+stored-row validation. The `repopilot run --record` option asks the application
+service to initialize or use that store after preflight finalizes. Phase 5.8.4 adds read-only lookup:
+
+```bash
+uv run repopilot history [--limit 1..100] [--json]
+uv run repopilot show RUN_ID [--json]
+```
+
+These commands read only runs previously saved with `run --record`; they do not initialize, migrate,
+repair, or change the database. A missing database is empty history for `history` and a
+`database_missing` result for `show`; an existing empty database is `listed` with no records. A
+missing run returns `not_found`. `history` exits 0 for listed or missing-database results, `show`
+exits 5 when the database or run is missing, invalid input exits 2, storage failures exit 4, and
+`Ctrl-C` exits 130.
+
+The Linux database defaults to `~/.local/share/repopilot/repopilot.db`, uses the packaged Alembic
+`0001_run_history` migration, and is restricted to supported local filesystems with
+user-owned `0700` directory and `0600` database permissions. It stores no task text, source content,
+patch, raw test output, credentials, grants, or private benchmark data. Default runs never open the
+database. When requested, JSON contains separate `workflow` and `recording` results; storage failure
+uses exit code 4 and leaves the workflow status intact. Recording retains selected metadata locally
+until explicit out-of-band deletion; no deletion or export command exists. History/show display only
+the approved stored record fields and never resume a workflow or recover consent. See
+[DATABASE.md](DATABASE.md) for schema and filesystem limitations.

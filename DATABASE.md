@@ -1,12 +1,30 @@
 # RepoPilot — Data Architecture and Database Contract
 
-> Status: Proposed v1.0 · Database: local SQLite; SQLAlchemy 2 ORM + Alembic migrations
+> Status: The broad multi-table design below remains future work. Phase 5.8.2 adds an application-
+> caller-only SQLite backend for the single finalized `RunRecord` table on Linux. Phase 5.8.3 adds
+> explicit `run --record`; Phase 5.8.4 adds read-only `history` and `show`; Phase 5.8.5 hardens
+> storage failure and privacy handling. Retention, artifacts,
+> and agent tracing remain future work.
 
 ## 1. Purpose and scope
 Store run metadata, step execution, user approvals, model usage, artifact references, evaluation outcomes, and audit evidence. **Do not** store API keys, bearer tokens, raw private files, entire prompt histories, or sandbox filesystem contents. SQLite is a local, single-user persistence layer, not an identity service.
 
+Phase 5.8.1 narrows history to a finalized-run record, Phase 5.8.3 adds an explicit `run --record`
+opt-in, and Phase 5.8.4 adds read-only `history` and `show` commands over those records. The broader
+entities in this document are future requirements, not part of the implemented schema. Read-only
+lookup must never create a DB.
+
 ## 2. Database location and access
-Default: platform-specific user data directory, e.g. `~/.local/share/repopilot/repopilot.db` on Linux; override with `REPOPILOT_DATA_DIR`. Use the relevant platform user-data location on Windows/macOS. Directory and DB permissions restricted to the invoking user where supported (directory 0700; file 0600). Do not put the runtime database inside a Git repository. Migrations are versioned.
+The Linux default is `~/.local/share/repopilot/repopilot.db`. A trusted application caller may
+provide a data directory through `StorageConfig`; environment variables and CLI arguments do not
+select or expand it. Other platforms are unsupported. The data directory must be owned by the
+effective user and mode 0700; the database must be a regular, single-link file owned by that user
+and mode 0600. Storage is limited to local ext4, XFS, Btrfs, and F2FS filesystems. Storage inside
+the source repository, symlink traversal, unsafe parents, and path substitution are rejected.
+The implementation pins directory and database descriptors and opens SQLite through those
+descriptors. It revalidates directory and database ownership/modes after opening and before each
+repository operation. These checks reduce path-substitution and permission-change windows but cannot
+eliminate races with a malicious process running as the same Unix user.
 
 **Access model:** only `persistence` repository classes open DB sessions. CLI calls application services; model providers, tool handlers and sandboxed code have **no DB access**. The sandbox cannot mount the data directory.
 
@@ -116,7 +134,10 @@ the current runtime does not calculate or persist costs.
 - `agent_steps(run_id, sequence)` UNIQUE; `runs(created_at)`, `runs(status)`.
 - `tool_executions(run_id, step_id)`, `approvals(run_id, decision)`, `artifacts(run_id, kind)`.
 - `eval_cases(suite_id, case_key)` UNIQUE; `eval_attempts(case_id, started_at)`.
-- Foreign keys enabled with `PRAGMA foreign_keys=ON`; database journal `WAL` for local concurrency; transaction per state transition; retry on transient lock contention.
+- The implemented history database contains only `runs` and Alembic's `alembic_version` metadata.
+  It uses SQLite's `DELETE` rollback-journal mode, a bounded busy timeout (maximum 1 second), and
+  one transaction per insertion. It does not use WAL or retry loops. Readers and writers use SQLite
+  locking; simultaneous access may return a stable locked outcome after the configured wait.
 
 ## 6. Writes and permissions
 | Component | Run metadata | Tool results | Approvals | Evaluation | Secrets |
@@ -153,3 +174,86 @@ FROM eval_attempts GROUP BY case_id;
 ```
 
 See [SECURITY.md](SECURITY.md) for data classification, [TESTING.md](TESTING.md) for migration checks.
+
+## 10. Phase 5.8.2 implemented `runs` schema
+
+The contract is `RunRecord` in `src/repopilot/persistence/run_history.py`. Alembic revision
+`0001_run_history` creates the single finalized `WorkflowReport` allowlist table, not agent lifecycle
+events. The `runs` table contains exactly the fields below; `alembic_version` is the only additional
+table. The report's `staged` status is preserved and never translated to agent `COMPLETED` or
+`verified=true`. SQLAlchemy metadata and the checked migration define the same columns, indexes,
+and named checks.
+
+| Column | SQLite type | Required | Contract and bound |
+|---|---|---:|---|
+| `run_id` | `TEXT` | yes | UUID canonical string; primary key; never upsert |
+| `recorded_at` | `TEXT` | yes | UTC ISO-8601 timestamp with offset `+00:00` |
+| `mode` | `TEXT` | yes | `dry_run` or `execute` |
+| `status` | `TEXT` | yes | Existing `WorkflowStatus` value |
+| `reason` | `TEXT` | yes | Known stable reason code, at most 64 characters |
+| `failure_code` | `TEXT` | no | Known stable code, at most 64 characters |
+| `provider` | `TEXT` | no | Exact selected provider (`openai`); selection is not contact evidence |
+| `model` | `TEXT` | no | Exact selected model, at most 100 characters |
+| `provider_contacted` | `INTEGER` | yes | Boolean 0/1; distinct from selection |
+| `provider_request_count` | `INTEGER` | yes | 0–4; must agree with contact flag |
+| `source_path` | `TEXT` | yes | Exact eligible relative `src/*.py` path, at most 256 characters; sensitive metadata |
+| `repository_identity` | `TEXT` | no | `sha256:` plus 64 lowercase hex characters; no host path |
+| `proposal_status` | `TEXT` | yes | Existing report proposal status |
+| `staging` | `TEXT` | yes | Existing report staging status |
+| `verification` | `TEXT` | yes | Existing verification status |
+| `verified` | `INTEGER` | yes | Boolean 0/1; true only for complete report evidence |
+| `source_unchanged` | `INTEGER` | no | Nullable boolean 0/1; null means unknown |
+| `final_candidate_sha256` | `TEXT` | no | 64 lowercase hex characters |
+| `container_cleanup` | `TEXT` | yes | `not_run`, `removed`, or `failed` |
+| `usage_status` | `TEXT` | yes | `not_run`, `known`, or `unknown` |
+| `input_tokens` | `INTEGER` | no | Nullable nonnegative provider-reported count |
+| `output_tokens` | `INTEGER` | no | Nullable nonnegative provider-reported count |
+| `estimated_cost_usd` | `REAL` | no | Always null in this contract; no trusted pricing snapshot exists |
+| `max_requests` | `INTEGER` | yes | 1–4 |
+| `max_input_tokens` | `INTEGER` | yes | 1–32,000 |
+| `max_output_tokens` | `INTEGER` | yes | 16–8,000 |
+| `repair_enabled` | `INTEGER` | yes | Boolean 0/1 |
+| `max_repairs` | `INTEGER` | yes | 0–2 |
+| `repair_attempts` | `INTEGER` | yes | 0–2 and no greater than `max_repairs` |
+| `max_wall_seconds` | `INTEGER` | yes | 1–300 |
+
+Application validation must enforce the finite workflow/status vocabularies and cross-column
+invariants even if future SQL `CHECK` constraints duplicate them. Use a unique primary key on
+`run_id`; never overwrite a duplicate. Index `recorded_at DESC, run_id DESC` for stable newest-first
+history and `status` for filtering. Lists must be bounded to 100. The tie-break uses the canonical
+UUID representation, and equal timestamps are ordered by descending UUID.
+
+The Alembic revision table is the schema version source. `open_for_write` is the explicit
+initialization/migration operation; it creates a fresh database and applies only trusted packaged
+migrations. Revision `0001_run_history` is the only supported revision today. Unknown revisions,
+older unsupported revisions, modified schemas, missing metadata, and corruption fail closed. No
+pre-existing database is automatically truncated, recreated, salvaged, or overwritten. If creation
+or initialization of a new database fails, the opener attempts to remove only the database inode and
+directories created by that invocation, after verifying their descriptor-bound identities. If that
+cleanup cannot be confirmed, opening reports `storage_unavailable` and leaves uncertain resources in
+place rather than deleting a replacement. Migration failures have a stable `migration_failed`
+status; raw SQL and exception text are not returned.
+`open_read_only` requires an existing current database and does not create directories, run
+migrations, change journal mode, or intentionally write database metadata. Filesystem snapshot tests
+assert no database, directory, WAL, SHM, or journal changes for read-only operations. `history`
+reports `database_missing` as an empty-history outcome without creating storage; an existing empty
+database reports `listed` with an empty array. `show` reports a missing database separately from a
+valid database with an unknown UUID. Neither command upgrades or repairs storage.
+
+Only these fields may be projected. Never persist task text or its digest by default, source bytes,
+patch diffs, prompts, verifier output, exception messages, credentials, disclosure grants, provider
+transcripts, private oracle data, agent steps, approvals, artifacts, or benchmark records. Missing
+usage remains null with `usage_status=unknown`; zero is a known measured value, not a substitute for
+unknown. Provider choice does not establish contact. Cost remains unknown/null.
+
+`StorageConfig`, `SQLiteRunHistoryRepository`, and the existing bounded repository protocol remain
+behind application services. The CLI reaches write initialization only with explicit `run --record`;
+`history` and `show` use only `open_read_only`. Default preflight never opens storage. Recording
+failure is a separate storage outcome and does not rewrite a workflow report. Providers and sandbox
+code receive no database handle. No retention, delete, export, or backup command exists.
+SQLite transactions and `synchronous=FULL` are used, and explicit initialization syncs the database
+and directory, but this is not a guarantee against power loss, filesystem defects, or hostile
+same-user races. Each row is revalidated through the strict record contract; Boolean columns are
+selected as integers and accepted only when they contain exactly 0 or 1. Failed insert transactions
+roll back, and lock waits remain bounded. The filesystem and kernel must honor SQLite locking and
+sync semantics.
