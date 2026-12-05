@@ -330,8 +330,36 @@ policy, and requests confirmation through a trusted terminal adapter in ui/appro
 are retained by the application coordinator, are process-local, and are consumed once. Callers
 receive the reviewed manifest and outcome, not the receipt. A digest binds manifest data but is not
 evidence of consent.
-The application service intentionally has no source writer: applying a patch consumes the receipt
-and returns live_application_disabled. No CLI, agent, or dispatcher path can apply a live patch.
+The application service intentionally has no production source-application workflow: applying a
+patch consumes the receipt and returns `live_application_disabled`. No CLI, agent, or dispatcher
+path can apply a live patch.
+
+Phase 5.9.0 adds a source identity snapshot captured against the manager-owned workspace baseline.
+It binds the trusted root, in-root directory chain, exact existing `src/*.py` file identity,
+relevant owner/mode metadata, content digest, and workspace identity; it exists only in memory.
+Baseline JSON and SQLite do not store those identities. A canonical verification projection is
+issued only for the concrete trusted Docker backend after both fixed checks complete for the final
+candidate, with exact command paths, candidate/workspace hashes, pinned image, cleanup, and
+source-integrity results. A version-two reviewed manifest binds the snapshot digest, candidate
+revision, and verification-evidence digest. The approval ledger can revoke unused receipts on
+cancellation or terminal close, but remains process-local. `SourceApplicationReport` keeps
+approval, verification, mutation, integrity, and durability states separate. Phase 5.9.1 adds an
+application-internal `SourceFileWriter` foundation, separate from `PatchApprovalService`: it accepts
+only a sealed trusted intent, and performs descriptor-relative, single-file replacement with a
+private temporary, revalidation, rename reconciliation, fsync, readback, and bounded physical
+outcome reporting. It does not construct intents in production or combine a write with consent and
+fresh verification evidence. It is not wired into the CLI, agent, dispatcher, provider, Docker,
+Git, or SQLite; production source application remains disabled. Linux descriptor checks reduce
+path substitution risk but do not remove all same-user races, make rename compare-and-swap, or
+establish absolute crash durability. Uncertain post-rename outcomes are retained and never
+automatically rolled back.
+
+Phase 5.9.3 makes the application report an explicit state projection rather than an inferred success
+flag. It records writer invocation, replacement attempt and observation separately from mutation,
+content integrity, durability, and cleanup. Unknown syscall effects stay unknown unless subsequent
+trusted observations resolve them. The application facade converts unexpected boundary exceptions to
+bounded reason codes and revokes unused approval where possible. Approval lifecycle reservation and
+revocation are process-local; terminal closure prevents further use through that service instance.
 
 Phase 4.5 adds `sandbox/execution.py` and `sandbox/docker_backend.py` for policy-gated execution of
 only the fixed Python syntax and pytest command families. `SandboxRunner` requires the exact active
@@ -553,3 +581,24 @@ outcomes. The `run --record` option explicitly opts into final-report storage; d
 not construct the recording service. `history` and `show` open only an existing database through
 the repository's read-only path and return allowlisted record fields; missing storage is never
 initialized or migrated. See [DATABASE.md](DATABASE.md) for the full schema and limits.
+
+### Phase 5.9.2 verified source application
+
+`VerifiedSourceApplicationService` is an application-only composition boundary. It accepts trusted
+run/workspace/staging/verification objects, requires evidence captured from the rootless Docker runner
+with the independently configured approved image digest, requests the existing complete diff and
+manifest-v2 human approval, revalidates source/candidate/evidence state, consumes the private receipt
+once, and constructs a sealed `SourceWriteIntent` for the manager-bound `SourceFileWriter`. It does
+not construct Docker or provider clients and has no CLI, tool, provider, SQLite or history reachability.
+Production CLI source application remains unavailable.
+Only the final writer facts determine whether the report is confirmed, uncertain, rejected, or unknown;
+verification alone never implies source application. Synthetic integration tests exercise the contract
+with a test-injected backend and temporary source repository; they do not establish live Docker or
+live-model success. Approval remains process-local and source-writing limitations remain those in
+SECURITY.md.
+
+Phase 5.9.3 also reserves each operation ID during consent so concurrent calls cannot issue duplicate
+receipts, rechecks cancellation after preview and consent, and blocks receipt use after revocation even
+if ledger cleanup itself fails. Unexpected writer and readback errors are reported without raw exception
+details; when rename may have taken effect but readback cannot establish the final file, the report is
+unknown rather than a confirmed integrity failure or success.
