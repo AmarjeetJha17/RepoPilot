@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import threading
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -225,6 +226,26 @@ class ExecutionResult:
     timeout_phase: ExecutionTimeoutPhase | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _SandboxVerificationAttestation:
+    """Private execution facts retained for evidence binding; never stores command output."""
+
+    command: VerificationCommand
+    relative_paths: tuple[str, ...]
+    status: ExecutionStatus
+    exit_code: int | None
+    duration_seconds: float
+    cleanup: CleanupStatus
+    real_container: bool
+    isolation_inspected: bool
+    image_digest: str | None
+    workspace_sha256: str | None
+    container_created: bool
+    execution_started: bool
+    output_truncated: bool
+    timeout_phase: ExecutionTimeoutPhase | None
+
+
 class _SandboxPolicyArgs(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
 
@@ -261,6 +282,8 @@ class SandboxRunner:
         self._backend = backend
         self._limits = limits
         self._lock = asyncio.Lock()
+        self._evidence_lock = threading.RLock()
+        self._verification_results: list[_SandboxVerificationAttestation] = []
         self._policy_registry = ToolRegistry(
             (
                 ToolDefinition(
@@ -289,6 +312,15 @@ class SandboxRunner:
         """Return the pinned digest portion of the trusted image reference."""
         return self._config.image.split("@")[1]
 
+    @property
+    def docker_context(self) -> str | None:
+        """Return the fixed Docker context for the trusted concrete backend only."""
+        from repopilot.sandbox.docker_backend import DockerCliBackend
+
+        if type(self._backend) is not DockerCliBackend:
+            return None
+        return self._backend.docker_context.value
+
     def workspace_sha256(self) -> str:
         """Return a digest of the current staged snapshot used to bind verifier evidence."""
         return self._workspace_digest()
@@ -299,6 +331,35 @@ class SandboxRunner:
         from repopilot.sandbox.docker_backend import DockerCliBackend
 
         return type(self._backend) is DockerCliBackend
+
+    def begin_verification_sequence(self) -> None:
+        """Discard prior-run evidence before a new candidate's verification begins."""
+        with self._evidence_lock:
+            self._verification_results.clear()
+
+    def _record_verification_result(
+        self, result: ExecutionResult, relative_paths: tuple[str, ...]
+    ) -> None:
+        with self._evidence_lock:
+            self._verification_results.append(
+                _SandboxVerificationAttestation(
+                    command=result.command,
+                    relative_paths=relative_paths,
+                    status=result.status,
+                    exit_code=result.exit_code,
+                    duration_seconds=result.duration_seconds,
+                    cleanup=result.cleanup,
+                    real_container=result.real_container,
+                    isolation_inspected=result.isolation_inspected,
+                    image_digest=result.image_digest,
+                    workspace_sha256=result.workspace_sha256,
+                    container_created=result.container_created,
+                    execution_started=result.execution_started,
+                    output_truncated=result.output_truncated,
+                    timeout_phase=result.timeout_phase,
+                )
+            )
+            del self._verification_results[:-2]
 
     def is_bound_to_run(
         self, manager: WorkspaceManager, handle: WorkspaceHandle, run_id: str
@@ -355,11 +416,15 @@ class SandboxRunner:
                 self._validate_request(request)
                 if cancellation is not None and cancellation.is_set():
                     status = ExecutionStatus.CANCELLED
-                    return self._result(execution_id, request.command, status, None, started)
+                    result = self._result(execution_id, request.command, status, None, started)
+                    self._record_verification_result(result, request.paths)
+                    return result
                 self._authorize(request)
                 if not self._integrity_is_eligible():
                     status = ExecutionStatus.DENIED
-                    return self._result(execution_id, request.command, status, None, started)
+                    result = self._result(execution_id, request.command, status, None, started)
+                    self._record_verification_result(result, request.paths)
+                    return result
                 argv = _command_argv(request)
                 workspace_digest = self._workspace_digest()
                 spec = ContainerSpec(
@@ -514,7 +579,7 @@ class SandboxRunner:
                         cleanup = CleanupStatus.FAILED
         if cleanup is CleanupStatus.FAILED:
             status = ExecutionStatus.CLEANUP_FAILED
-        return ExecutionResult(
+        result = ExecutionResult(
             execution_id,
             request.command,
             status,
@@ -533,6 +598,8 @@ class SandboxRunner:
             execution_duration_seconds,
             timeout_phase,
         )
+        self._record_verification_result(result, request.paths)
+        return result
 
     def _validate_request(self, request: SandboxRequest) -> None:
         if not isinstance(request, SandboxRequest):
