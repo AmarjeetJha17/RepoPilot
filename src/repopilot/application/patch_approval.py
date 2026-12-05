@@ -1,8 +1,8 @@
 """Read-only preflight and exact-action consent for staged patch proposals.
 
-This module deliberately has no live filesystem writer. Receipt consumption is
-implemented, but source application remains disabled until its Linux mutation
-and recovery guarantees are independently established.
+This module deliberately has no filesystem writer. Its legacy ``apply_approved`` path remains
+disabled; the application-only VerifiedSourceApplicationService may consume a v2 receipt and pass
+a sealed write intent to the separately bound Linux source writer after fresh verification.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import hashlib
 import os
 import stat
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from repopilot.agent.contracts import ToolCall
 from repopilot.application.patch_staging import PatchStager
+from repopilot.application.source_identity import (
+    SourceIdentityError,
+    SourceIdentityReasonCode,
+    SourceIdentitySnapshot,
+    revalidate_source_identity,
+)
+from repopilot.application.verification_evidence import (
+    VerifiedCandidateEvidence,
+    current_workspace_sha256,
+)
 from repopilot.sandbox.patches import (
     DiffPreview,
     FileReplacement,
@@ -106,6 +117,8 @@ class ApprovalOutcome:
     approved: bool
     reason: ApprovalReasonCode | None
     manifest: ReviewedPatchManifest | None = None
+    source_snapshot: SourceIdentitySnapshot | None = None
+    state: ApprovalConsumptionState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +154,11 @@ class PatchApprovalService:
         self._confirmer = confirmer
         self._ledger = ledger
         self._receipts: dict[str, tuple[str, ApprovalReceipt]] = {}
+        self._receipt_lock = threading.RLock()
+        self._pending_operations: set[str] = set()
+        self._consumed_operations: set[str] = set()
+        self._accepting_approvals = True
+        self._revoked_operations: set[str] = set()
         self._clock = clock or (lambda: datetime.now(UTC))
         if approval_ttl <= timedelta(0):
             raise ValueError("Approval lifetime must be positive.")
@@ -158,24 +176,87 @@ class PatchApprovalService:
         )
         self._policy = policy or DefaultPolicyEngine(self._registry)
 
+    def is_bound_to_source_application(
+        self,
+        manager: WorkspaceManager,
+        handle: WorkspaceHandle,
+        stager: PatchStager,
+        run_id: str,
+    ) -> bool:
+        """Check exact source-approval dependencies without issuing or consuming authority."""
+        if (
+            self._manager is not manager
+            or self._handle is not handle
+            or self._stager is not stager
+            or not isinstance(run_id, str)
+            or self._authorization.run_id != run_id
+            or self._authorization.workspace is not ExecutionWorkspace.SOURCE
+            or self._authorization.workspace_root != handle.source_root
+            or not stager.is_bound_to_run(manager, handle, run_id)
+        ):
+            return False
+        try:
+            return self._authorization.workspace_identity == repository_identity_for_handle(handle)
+        except PatchApprovalError:
+            return False
+
     def request_approval(
         self,
         proposal: PatchProposal,
         staging_result: PatchStagingResult,
         *,
         operation_id: str,
+        verification_evidence: VerifiedCandidateEvidence | None = None,
     ) -> ApprovalOutcome:
         """Revalidate stage and source, require policy approval, then ask the local user."""
+        if not isinstance(operation_id, str) or not operation_id:
+            return ApprovalOutcome(False, ApprovalReasonCode.INVALID_MANIFEST)
+        with self._receipt_lock:
+            if not self._accepting_approvals:
+                return ApprovalOutcome(False, ApprovalReasonCode.CANCELLED)
+            if operation_id in self._pending_operations or operation_id in self._receipts:
+                return ApprovalOutcome(False, ApprovalReasonCode.OPERATION_IN_PROGRESS)
+            if operation_id in self._revoked_operations:
+                return ApprovalOutcome(False, ApprovalReasonCode.CANCELLED)
+            if operation_id in self._consumed_operations:
+                return ApprovalOutcome(False, ApprovalReasonCode.REPLAYED)
+            self._pending_operations.add(operation_id)
+        try:
+            return self._request_approval_once(
+                proposal,
+                staging_result,
+                operation_id=operation_id,
+                verification_evidence=verification_evidence,
+            )
+        finally:
+            with self._receipt_lock:
+                self._pending_operations.discard(operation_id)
+
+    def _request_approval_once(
+        self,
+        proposal: PatchProposal,
+        staging_result: PatchStagingResult,
+        *,
+        operation_id: str,
+        verification_evidence: VerifiedCandidateEvidence | None,
+    ) -> ApprovalOutcome:
+        """Run one reserved operation without holding the lifecycle lock during consent."""
         now = _utc_now(self._clock())
         try:
-            manifest, preview, repository_label = self._preflight(
-                proposal, staging_result, operation_id, now
+            manifest, preview, repository_label, snapshot = self._preflight(
+                proposal, staging_result, operation_id, now, verification_evidence
             )
         except PatchApprovalError as error:
             self._ledger._record_preflight_denial(
                 self._authorization.run_id, operation_id, now, error.reason
             )
             return ApprovalOutcome(False, error.reason)
+        with self._receipt_lock:
+            if not self._accepting_approvals:
+                self._ledger._record_denial(
+                    manifest, _utc_now(self._clock()), ApprovalReasonCode.CANCELLED
+                )
+                return ApprovalOutcome(False, ApprovalReasonCode.CANCELLED, manifest, snapshot)
         try:
             decision = self._confirmer.confirm(
                 manifest,
@@ -185,29 +266,118 @@ class PatchApprovalService:
             )
         except Exception:
             self._ledger._record_denial(manifest, now, ApprovalReasonCode.USER_DENIED)
-            return ApprovalOutcome(False, ApprovalReasonCode.USER_DENIED, manifest)
+            return ApprovalOutcome(False, ApprovalReasonCode.USER_DENIED, manifest, snapshot)
+        with self._receipt_lock:
+            if not self._accepting_approvals:
+                self._ledger._record_denial(
+                    manifest, _utc_now(self._clock()), ApprovalReasonCode.CANCELLED
+                )
+                return ApprovalOutcome(False, ApprovalReasonCode.CANCELLED, manifest, snapshot)
         if not isinstance(decision, TrustedApprovalDecision):
             self._ledger._record_denial(manifest, now, ApprovalReasonCode.USER_DENIED)
-            return ApprovalOutcome(False, ApprovalReasonCode.USER_DENIED, manifest)
+            return ApprovalOutcome(False, ApprovalReasonCode.USER_DENIED, manifest, snapshot)
         if not decision.approved:
             reason = decision.reason or ApprovalReasonCode.USER_DENIED
             self._ledger._record_denial(manifest, now, reason)
-            return ApprovalOutcome(False, reason, manifest)
+            return ApprovalOutcome(False, reason, manifest, snapshot)
+        if snapshot is not None:
+            validation = revalidate_source_identity(self._manager, self._handle, snapshot)
+            if not validation.valid:
+                self._ledger._record_denial(
+                    manifest, _utc_now(self._clock()), ApprovalReasonCode.REPOSITORY_CHANGED
+                )
+                return ApprovalOutcome(
+                    False, ApprovalReasonCode.REPOSITORY_CHANGED, manifest, snapshot
+                )
         try:
-            receipt = self._ledger._issue(manifest, _utc_now(self._clock()))
+            with self._receipt_lock:
+                if not self._accepting_approvals:
+                    self._ledger._record_denial(
+                        manifest, _utc_now(self._clock()), ApprovalReasonCode.CANCELLED
+                    )
+                    return ApprovalOutcome(False, ApprovalReasonCode.CANCELLED, manifest, snapshot)
+                receipt = self._ledger._issue(manifest, _utc_now(self._clock()))
+                self._receipts[manifest.operation_id] = (manifest.digest, receipt)
         except (TypeError, ValueError):
+            revoked = self.revoke_operation(operation_id)
             self._ledger._record_denial(
                 manifest, _utc_now(self._clock()), ApprovalReasonCode.EXPIRED
             )
-            return ApprovalOutcome(False, ApprovalReasonCode.EXPIRED, manifest)
-        self._receipts[manifest.operation_id] = (manifest.digest, receipt)
-        return ApprovalOutcome(True, None, manifest)
+            return ApprovalOutcome(
+                False,
+                ApprovalReasonCode.EXPIRED,
+                manifest,
+                snapshot,
+                ApprovalConsumptionState.REVOKED if revoked else ApprovalConsumptionState.EXPIRED,
+            )
+        except Exception:
+            revoked = self.revoke_operation(operation_id)
+            return ApprovalOutcome(
+                False,
+                ApprovalReasonCode.RECEIPT_ISSUE_FAILED,
+                manifest,
+                snapshot,
+                ApprovalConsumptionState.REVOKED if revoked else ApprovalConsumptionState.UNKNOWN,
+            )
+        return ApprovalOutcome(True, None, manifest, snapshot)
+
+    def request_source_application_approval(
+        self,
+        proposal: PatchProposal,
+        staging_result: PatchStagingResult,
+        *,
+        operation_id: str,
+        verification_evidence: VerifiedCandidateEvidence,
+    ) -> ApprovalOutcome:
+        """Request only a version-two approval bound to source and verification evidence."""
+        if not isinstance(verification_evidence, VerifiedCandidateEvidence):
+            return ApprovalOutcome(False, ApprovalReasonCode.PREFLIGHT_FAILED)
+        outcome = self.request_approval(
+            proposal,
+            staging_result,
+            operation_id=operation_id,
+            verification_evidence=verification_evidence,
+        )
+        if outcome.approved and (outcome.manifest is None or outcome.manifest.version != 2):
+            revoked = self.revoke_operation(operation_id)
+            return ApprovalOutcome(
+                False,
+                ApprovalReasonCode.INVALID_MANIFEST,
+                outcome.manifest,
+                outcome.source_snapshot,
+                ApprovalConsumptionState.REVOKED if revoked else ApprovalConsumptionState.UNKNOWN,
+            )
+        return outcome
 
     def apply_approved(
         self, manifest: ReviewedPatchManifest, *, now: datetime | None = None
     ) -> LiveApplicationResult:
         """Consume the private receipt for one attempt; source mutation remains disabled."""
-        stored = self._receipts.pop(manifest.operation_id, None)
+        if not isinstance(manifest, ReviewedPatchManifest):
+            invalid = ApprovalValidationResult(
+                False,
+                ApprovalConsumptionState.REJECTED,
+                ApprovalReasonCode.INVALID_RECEIPT,
+            )
+            return LiveApplicationResult(False, invalid.reason, invalid)
+        with self._receipt_lock:
+            if manifest.operation_id in self._revoked_operations:
+                invalid = ApprovalValidationResult(
+                    False,
+                    ApprovalConsumptionState.REVOKED,
+                    ApprovalReasonCode.CANCELLED,
+                )
+                return LiveApplicationResult(False, invalid.reason, invalid)
+            stored = self._receipts.pop(manifest.operation_id, None)
+            if stored is not None:
+                _, receipt = stored
+                # Mark consumed before the legacy application path, even when disabled.
+                self._consumed_operations.add(manifest.operation_id)
+                return LivePatchApplicationService(self._ledger).apply(
+                    receipt,
+                    manifest,
+                    now=now,
+                )
         if stored is None:
             invalid = ApprovalValidationResult(
                 False,
@@ -215,12 +385,135 @@ class PatchApprovalService:
                 ApprovalReasonCode.INVALID_RECEIPT,
             )
             return LiveApplicationResult(False, invalid.reason, invalid)
-        _, receipt = stored
-        return LivePatchApplicationService(self._ledger).apply(
-            receipt,
-            manifest,
-            now=now,
-        )
+        raise AssertionError("unreachable")
+
+    def consume_source_application_approval(
+        self, manifest: ReviewedPatchManifest, *, now: datetime | None = None
+    ) -> ApprovalValidationResult:
+        """Consume one exact v2 receipt without exposing it or enabling legacy application."""
+        if not isinstance(manifest, ReviewedPatchManifest):
+            return ApprovalValidationResult(
+                False,
+                ApprovalConsumptionState.REJECTED,
+                ApprovalReasonCode.INVALID_RECEIPT,
+            )
+        current = _utc_now(now or self._clock())
+        with self._receipt_lock:
+            if manifest.operation_id in self._revoked_operations:
+                return ApprovalValidationResult(
+                    False,
+                    ApprovalConsumptionState.REVOKED,
+                    ApprovalReasonCode.CANCELLED,
+                )
+            stored = self._receipts.pop(manifest.operation_id, None)
+            if stored is None:
+                state = (
+                    ApprovalConsumptionState.REVOKED
+                    if manifest.operation_id in self._revoked_operations
+                    else ApprovalConsumptionState.REJECTED
+                )
+                reason = (
+                    ApprovalReasonCode.CANCELLED
+                    if state is ApprovalConsumptionState.REVOKED
+                    else ApprovalReasonCode.INVALID_RECEIPT
+                )
+                return ApprovalValidationResult(False, state, reason)
+            receipt = stored[1]
+            if manifest.version != 2:
+                self._revoked_operations.add(manifest.operation_id)
+                try:
+                    self._ledger.revoke(receipt, current)
+                    self._ledger.revoke_outstanding(
+                        self._authorization.run_id,
+                        current,
+                        operation_id=manifest.operation_id,
+                    )
+                except Exception:
+                    pass
+                return ApprovalValidationResult(
+                    False,
+                    ApprovalConsumptionState.REJECTED,
+                    ApprovalReasonCode.INVALID_MANIFEST,
+                )
+            # A validation attempt consumes this operation's one use, even when rejected.
+            self._consumed_operations.add(manifest.operation_id)
+            try:
+                result = self._ledger.consume(receipt, manifest, current)
+            except Exception:
+                self._revoked_operations.add(manifest.operation_id)
+                try:
+                    self._ledger.revoke(receipt, current)
+                    self._ledger.revoke_outstanding(
+                        self._authorization.run_id,
+                        current,
+                        operation_id=manifest.operation_id,
+                    )
+                except Exception:
+                    pass
+                raise
+            return result
+
+    def revoke_operation(self, operation_id: str) -> bool:
+        """Revoke one outstanding receipt; repeated revocation is safe."""
+        with self._receipt_lock:
+            stored = self._receipts.get(operation_id)
+            if stored is None:
+                if operation_id in self._revoked_operations:
+                    return True
+                try:
+                    revoked = (
+                        self._ledger.revoke_outstanding(
+                            self._authorization.run_id,
+                            _utc_now(self._clock()),
+                            operation_id=operation_id,
+                        )
+                        > 0
+                    )
+                except Exception:
+                    self._revoked_operations.add(operation_id)
+                    return False
+                if revoked:
+                    self._revoked_operations.add(operation_id)
+                return revoked
+            try:
+                revoked = self._ledger.revoke(stored[1], _utc_now(self._clock()))
+            except Exception:
+                try:
+                    revoked = (
+                        self._ledger.revoke_outstanding(
+                            self._authorization.run_id,
+                            _utc_now(self._clock()),
+                            operation_id=operation_id,
+                        )
+                        > 0
+                    )
+                except Exception:
+                    revoked = False
+            if revoked:
+                self._receipts.pop(operation_id, None)
+                self._revoked_operations.add(operation_id)
+            else:
+                # A failed revoke cannot later be consumed through this service.
+                self._revoked_operations.add(operation_id)
+            return revoked
+
+    def revoke_all(self) -> int:
+        """Close this approval lifecycle and revoke every unused run-scoped receipt."""
+        with self._receipt_lock:
+            self._accepting_approvals = False
+            self._revoked_operations.update(self._receipts)
+            self._receipts.clear()
+            return self._ledger.revoke_outstanding(
+                self._authorization.run_id, _utc_now(self._clock())
+            )
+
+    def cancel(self) -> int:
+        """Cancellation terminal path: prevent issuance and revoke outstanding receipts."""
+        return self.revoke_all()
+
+    def close(self) -> int:
+        """Terminal workflow cleanup: prevent issuance and revoke unused receipts."""
+        return self.revoke_all()
 
     def _preflight(
         self,
@@ -228,7 +521,8 @@ class PatchApprovalService:
         staging_result: PatchStagingResult,
         operation_id: str,
         now: datetime,
-    ) -> tuple[ReviewedPatchManifest, DiffPreview, str]:
+        verification_evidence: VerifiedCandidateEvidence | None = None,
+    ) -> tuple[ReviewedPatchManifest, DiffPreview, str, SourceIdentitySnapshot | None]:
         if not sys.platform.startswith("linux"):
             raise PatchApprovalError(ApprovalReasonCode.UNSUPPORTED_PLATFORM)
         try:
@@ -304,6 +598,37 @@ class PatchApprovalService:
             self._stager.limits.max_file_bytes,
             self._stager.limits.max_total_bytes,
         )
+        source_snapshot: SourceIdentitySnapshot | None = None
+        if verification_evidence is not None:
+            if not isinstance(verification_evidence, VerifiedCandidateEvidence):
+                raise PatchApprovalError(ApprovalReasonCode.PREFLIGHT_FAILED)
+            if len(expected_paths) != 1:
+                raise PatchApprovalError(ApprovalReasonCode.SCOPE_MISMATCH)
+            try:
+                source_snapshot = SourceIdentitySnapshot.capture(
+                    self._manager, self._handle, expected_paths[0]
+                )
+            except SourceIdentityError as error:
+                raise PatchApprovalError(
+                    _approval_reason_for_source_identity(error.reason)
+                ) from None
+            expected_candidate_sha = expected_summaries[expected_paths[0]][1]
+            staged_reader = self._manager.read_access(self._handle)
+            staged_candidate = staged_reader.read_bytes(
+                expected_paths[0], max_bytes=staged_reader.max_file_bytes
+            )
+            if (
+                verification_evidence.run_id != self._authorization.run_id
+                or verification_evidence.workspace_identity
+                != f"workspace:{self._handle.identity.value}"
+                or verification_evidence.candidate_path != expected_paths[0]
+                or verification_evidence.candidate_sha256 != expected_candidate_sha
+                or staged_candidate.truncated
+                or hashlib.sha256(staged_candidate.content).hexdigest() != expected_candidate_sha
+                or verification_evidence.workspace_sha256
+                != current_workspace_sha256(self._manager, self._handle)
+            ):
+                raise PatchApprovalError(ApprovalReasonCode.PATCH_CHANGED)
         entries = tuple(
             PatchManifestEntry(path, item.expected_sha256, expected_summaries[path][1])
             for path, item in sorted(replacements.items())
@@ -318,8 +643,20 @@ class PatchApprovalService:
             limits=self._stager.limits.as_tuple(),
             created_at=now,
             expires_at=now + self._approval_ttl,
+            version=2 if verification_evidence is not None else 1,
+            source_snapshot_digest=(
+                source_snapshot.digest if source_snapshot is not None else None
+            ),
+            candidate_revision=(
+                verification_evidence.candidate_revision
+                if verification_evidence is not None
+                else None
+            ),
+            verification_evidence_digest=(
+                verification_evidence.digest if verification_evidence is not None else None
+            ),
         )
-        return manifest, preview, repository_label
+        return manifest, preview, repository_label, source_snapshot
 
     def _authorize_live_paths(self, operation_id: str, paths: tuple[str, ...]) -> None:
         try:
@@ -378,6 +715,31 @@ def _approval_reason_for_policy_denial(reason: PolicyReasonCode) -> ApprovalReas
     if reason in _RESOURCE_SCOPE_POLICY_REASONS:
         return ApprovalReasonCode.SCOPE_MISMATCH
     return ApprovalReasonCode.POLICY_DENIED
+
+
+def _approval_reason_for_source_identity(reason: SourceIdentityReasonCode) -> ApprovalReasonCode:
+    if reason in {
+        SourceIdentityReasonCode.INVALID_PATH,
+        SourceIdentityReasonCode.WORKSPACE_MISMATCH,
+        SourceIdentityReasonCode.SYMLINK_REJECTED,
+        SourceIdentityReasonCode.HARDLINK_REJECTED,
+        SourceIdentityReasonCode.MOUNT_CROSSING,
+        SourceIdentityReasonCode.UNSAFE_PERMISSIONS,
+        SourceIdentityReasonCode.OWNERSHIP_MISMATCH,
+        SourceIdentityReasonCode.UNSUPPORTED_FILE_TYPE,
+        SourceIdentityReasonCode.UNSUPPORTED_METADATA,
+    }:
+        return ApprovalReasonCode.SCOPE_MISMATCH
+    if reason in {
+        SourceIdentityReasonCode.REPOSITORY_CHANGED,
+        SourceIdentityReasonCode.PARENT_CHANGED,
+        SourceIdentityReasonCode.TARGET_CHANGED,
+        SourceIdentityReasonCode.BASELINE_MISMATCH,
+    }:
+        return ApprovalReasonCode.REPOSITORY_CHANGED
+    if reason is SourceIdentityReasonCode.UNSUPPORTED_PLATFORM:
+        return ApprovalReasonCode.UNSUPPORTED_PLATFORM
+    return ApprovalReasonCode.PREFLIGHT_FAILED
 
 
 class LivePatchApplicationService:

@@ -211,6 +211,41 @@ still requires the Phase 5.2 trusted grant. There is no live source application,
 automated repair loop, or independent verification claim. Linux descriptor-relative protections
 apply only on supported Linux workspaces; Windows does not verify those filesystem guarantees.
 
+### Phase 5.9 source identity, verification, approval, and writer boundaries
+
+Phase 5.9.0 added no source writer. `WorkspaceManager` captures
+ephemeral source device/inode, owner/mode, and in-root parent-chain identities alongside the
+in-memory baseline for eligible files; baseline JSON and SQLite omit these fields. The source
+snapshot API is Linux-only, descriptor-relative, no-follow, single-file (`src/*.py`), rejects
+mount crossings, hard links, unsafe ownership/mode, extended attributes, unsupported types,
+oversized files, and invalid UTF-8, and returns bounded reason codes without absolute paths or
+contents. It compares the current source against the identity and digest captured during workspace
+preparation. Descriptor checks cannot prevent every same-user race between validation operations.
+
+Trusted verification evidence is projected only from the concrete `DockerCliBackend`-bound
+`SandboxRunner` execution record, the final `RepairLoopResult`, and the current candidate/workspace
+hashes. It requires the complete fixed syntax/pytest check pair, matching exact relative command
+paths, image and workspace identities, successful cleanup, and unchanged source. The canonical
+projection omits output and provider data. Injected fixture evidence exercises contracts only and
+is not Docker acceptance. Version-two approval manifests bind the snapshot, final candidate
+revision, and verification-evidence digests; legacy version-one approval remains limited to the
+existing disabled application path. The process-local ledger supports explicit cancellation and
+terminal-close revocation. It is not durable, cross-process, or reusable from run history.
+
+`SourceApplicationReport` remains a typed orchestration-level contract. Phase 5.9.1 adds an
+application-internal `SourceFileWriter` that can replace one exact existing `src/*.py` file only
+when called with a sealed trusted intent bound to an active manager-owned workspace and source
+snapshot. It uses descriptor-relative Linux operations, an exclusive same-directory temporary,
+strict metadata checks, rename reconciliation, fsync, readback, and identity-checked cleanup. The
+writer does not issue consent, construct a trusted intent in production, or integrate approval and
+fresh verification evidence. It is not reachable through the CLI, model tools, providers, Docker,
+Git, or SQLite; production source application therefore remains unavailable. Same-user races remain,
+rename is not compare-and-swap, and fsync does not establish absolute crash durability. Ambiguous
+post-rename outcomes are reported as uncertain, with no automatic rollback. SQLite schema is
+unchanged and stores neither snapshots, verification receipts, approval receipts, nor application
+outcomes. Source application commands, Git mutation, and production provider execution remain
+disabled.
+
 ## 5. Sandbox baseline
 A **reference Docker runner** must:
 - Use disposable workspace mounted only where required; avoid exposing developer repository, host home and daemon socket.
@@ -651,3 +686,37 @@ each row through the immutable contract, validates stored Boolean integers as ex
 Rich renders values as text rather than markup. These
 commands instantiate no provider, Docker backend, shell, Git mutation, or grant authority. A read
 may fail on a valid but locked database; failures are never converted to empty history.
+
+### Phase 5.9.2 source application remains application-only
+
+The application-only `VerifiedSourceApplicationService` accepts only the current single staged
+`src/*.py` candidate and `VerifiedCandidateEvidence` captured from a trusted real backend bound to the
+`rootless` Docker context and an independently approved digest-pinned image. Docker verification must
+already be complete, use the fixed checks and network-disabled/no-pull backend, report successful
+cleanup, and establish source integrity. A complete diff and explicit human approval produce the
+existing manifest-v2 one-use receipt; final source, staging, diff and evidence checks run again before
+receipt consumption. Cancellation or deadline expiry revokes unused approval. The receipt remains
+process-local, ephemeral and non-durable; no SQLite record can authorize a write.
+
+Production CLI source application remains unavailable, and no provider, model tool, history, arbitrary
+shell, Git operation, or Docker invocation is connected to this service. Application uses the existing
+descriptor-relative Linux writer for exactly one file. Same-user filesystem races are not eliminated;
+fsync results do not provide an absolute crash-durability guarantee, and uncertain writes are neither
+retried nor automatically rolled back. Synthetic temporary-repository tests are contract coverage only;
+they are not evidence of actual Docker acceptance or live-model repair success.
+
+Phase 5.9.3 reports writer invocation, replacement attempt, replacement observation, readback,
+file/directory sync, temporary cleanup, and descriptor closure as separate facts. A syscall that raises
+after a possible side effect is not treated as proof that no mutation occurred. If the installed file
+cannot be safely read back through the pinned identity, the outcome remains unknown; a confirmed
+different readback is reported as an integrity failure. Unexpected exception messages are discarded.
+The approval service reserves an operation ID while consent is in progress and blocks later receipt
+consumption after revocation, including when the ledger's own revoke operation fails. This protection
+is process-local and applies through that service instance; it is not durable or cross-process.
+
+Cancellation is rechecked after preview and consent and before receipt consumption and writer entry.
+Terminal approval closure rejects new consent and revokes outstanding receipts. If revocation or
+ledger cleanup fails, the application service refuses further receipt use and reports the revocation
+state as unknown; this does not prove the in-memory ledger has been physically restored. Temporary
+filesystem cleanup failures are reported as uncertain application outcomes and do not trigger retries
+or rollback.

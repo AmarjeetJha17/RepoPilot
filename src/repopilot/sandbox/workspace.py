@@ -191,12 +191,40 @@ class WorkspaceCleanupState(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class SourcePathIdentity:
+    """Ephemeral inode and metadata identity captured while copying source into staging."""
+
+    relative_path: str
+    device: int
+    inode: int
+    owner: int
+    group: int
+    mode: int
+
+    def __post_init__(self) -> None:
+        if (
+            (
+                self.relative_path
+                and any(part in {"", ".", ".."} for part in self.relative_path.split("/"))
+            )
+            or self.device < 0
+            or self.inode <= 0
+            or self.owner < 0
+            or self.group < 0
+            or not 0 <= self.mode <= 0o7777
+        ):
+            raise ValueError("Source path identity metadata is invalid.")
+
+
+@dataclass(frozen=True, slots=True)
 class BaselineFile:
     """One staged relative file and its content-integrity metadata."""
 
     path: str
     size_bytes: int
     sha256: str
+    source_identity: SourcePathIdentity | None = None
+    source_parent_chain: tuple[SourcePathIdentity, ...] = ()
 
     def __post_init__(self) -> None:
         if (
@@ -211,6 +239,15 @@ class BaselineFile:
             or not isinstance(self.sha256, str)
             or len(self.sha256) != 64
             or any(character not in "0123456789abcdef" for character in self.sha256)
+            or (self.source_identity is None) != (not self.source_parent_chain)
+            or (
+                self.source_identity is not None
+                and not isinstance(self.source_identity, SourcePathIdentity)
+            )
+            or any(not isinstance(item, SourcePathIdentity) for item in self.source_parent_chain)
+            or (
+                self.source_identity is not None and self.source_identity.relative_path != self.path
+            )
         ):
             raise ValueError("Baseline entries require safe relative paths and SHA-256 metadata.")
 
@@ -406,7 +443,16 @@ class WorkspaceManager:
                 raise WorkspaceError(WorkspaceErrorCode.DESTINATION_UNSAFE)
 
             copy_state = _CopyState(self._limits)
-            _copy_directory(source_fd, root_fd, "", 0, copy_state, source_before.st_dev)
+            root_source_identity = _source_path_identity("", source_before)
+            _copy_directory(
+                source_fd,
+                root_fd,
+                "",
+                0,
+                copy_state,
+                source_before.st_dev,
+                (root_source_identity,),
+            )
             if not _same_stat(
                 source_before, os.fstat(source_fd)
             ) or source_mounts != _mount_points_under(source, _read_mount_points()):
@@ -698,6 +744,7 @@ def _copy_directory(
     depth: int,
     state: _CopyState,
     source_device: int,
+    source_parent_chain: tuple[SourcePathIdentity, ...],
 ) -> None:
     before = os.fstat(source_fd)
     for name in _entry_names(source_fd):
@@ -730,6 +777,10 @@ def _copy_directory(
                     child_depth,
                     state,
                     source_device,
+                    (
+                        *source_parent_chain,
+                        _source_path_identity(relative, os.fstat(child_source_fd)),
+                    ),
                 )
             finally:
                 os.close(child_source_fd)
@@ -741,10 +792,21 @@ def _copy_directory(
                 name,
                 source_info,
                 state,
+                relative,
+                source_parent_chain,
             )
             if result is not None:
-                size, digest, content = result
-                state.files.append(BaselineFile(relative, size, digest))
+                size, digest, content, source_identity = result
+                bind_source_identity = _source_identity_eligible(relative)
+                state.files.append(
+                    BaselineFile(
+                        relative,
+                        size,
+                        digest,
+                        source_identity if bind_source_identity else None,
+                        source_parent_chain if bind_source_identity else (),
+                    )
+                )
                 state.baseline_contents[relative] = content
         else:
             raise WorkspaceError(WorkspaceErrorCode.UNSUPPORTED_ENTRY)
@@ -758,7 +820,9 @@ def _copy_regular_file(
     name: str,
     source_info: os.stat_result,
     state: _CopyState,
-) -> tuple[int, str, bytes] | None:
+    relative_path: str,
+    source_parent_chain: tuple[SourcePathIdentity, ...],
+) -> tuple[int, str, bytes, SourcePathIdentity] | None:
     if source_info.st_size > state.limits.max_file_bytes:
         raise WorkspaceError(WorkspaceErrorCode.LIMIT_EXCEEDED)
     if source_info.st_size + state.total_bytes > state.limits.max_total_bytes:
@@ -803,7 +867,12 @@ def _copy_regular_file(
             raise WorkspaceError(WorkspaceErrorCode.SOURCE_CHANGED)
         state.total_bytes += total
         snapshot = bytes(content)
-        return total, hashlib.sha256(snapshot).hexdigest(), snapshot
+        return (
+            total,
+            hashlib.sha256(snapshot).hexdigest(),
+            snapshot,
+            _source_path_identity(relative_path, opened),
+        )
     except BaseException:
         if destination_fd >= 0:
             os.close(destination_fd)
@@ -1059,6 +1128,22 @@ def _is_reparse(mode: int, info: os.stat_result) -> bool:
 
 def _same_identity(left: os.stat_result, right: os.stat_result) -> bool:
     return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+
+def _source_path_identity(relative_path: str, info: os.stat_result) -> SourcePathIdentity:
+    return SourcePathIdentity(
+        relative_path,
+        info.st_dev,
+        info.st_ino,
+        info.st_uid,
+        info.st_gid,
+        stat.S_IMODE(info.st_mode),
+    )
+
+
+def _source_identity_eligible(relative: str) -> bool:
+    parts = relative.split("/")
+    return len(parts) == 2 and parts[0] == "src" and parts[1].endswith(".py")
 
 
 def _same_stat(left: os.stat_result, right: os.stat_result) -> bool:

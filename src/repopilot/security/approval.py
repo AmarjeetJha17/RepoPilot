@@ -35,6 +35,8 @@ class ApprovalReasonCode(StrEnum):
     MANIFEST_CHANGED = "manifest_changed"
     CANCELLED = "cancelled"
     PREFLIGHT_FAILED = "preflight_failed"
+    OPERATION_IN_PROGRESS = "operation_in_progress"
+    RECEIPT_ISSUE_FAILED = "receipt_issue_failed"
 
 
 class ApprovalConsumptionState(StrEnum):
@@ -44,6 +46,8 @@ class ApprovalConsumptionState(StrEnum):
     EXPIRED = "expired"
     REJECTED = "rejected"
     REPLAYED = "replayed"
+    REVOKED = "revoked"
+    UNKNOWN = "unknown"
 
 
 class ApprovalAuditStatus(StrEnum):
@@ -53,6 +57,7 @@ class ApprovalAuditStatus(StrEnum):
     DENIED = "denied"
     CONSUMED = "consumed"
     REJECTED = "rejected"
+    REVOKED = "revoked"
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,8 +90,14 @@ class ReviewedPatchManifest:
     limits: tuple[int, ...]
     created_at: datetime
     expires_at: datetime
+    version: int = 1
+    source_snapshot_digest: str | None = None
+    candidate_revision: int | None = None
+    verification_evidence_digest: str | None = None
 
     def __post_init__(self) -> None:
+        if type(self.version) is not int:
+            raise ValueError("Patch manifest version must be an integer.")
         if not _valid_label(self.run_id) or not _valid_label(self.operation_id):
             raise ValueError("Manifest identifiers must be non-empty safe labels.")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", self.repository_identity):
@@ -114,6 +125,32 @@ class ReviewedPatchManifest:
         expires = _as_utc(self.expires_at)
         if expires <= created:
             raise ValueError("Manifest expiration must follow its creation time.")
+        if self.version == 1:
+            if any(
+                value is not None
+                for value in (
+                    self.source_snapshot_digest,
+                    self.candidate_revision,
+                    self.verification_evidence_digest,
+                )
+            ):
+                raise ValueError(
+                    "Version one manifests cannot contain source-application evidence."
+                )
+        elif self.version == 2:
+            if (
+                len(self.entries) != 1
+                or not _valid_source_application_path(self.entries[0].path)
+                or not _valid_digest(self.source_snapshot_digest)
+                or type(self.candidate_revision) is not int
+                or self.candidate_revision < 0
+                or not _valid_digest(self.verification_evidence_digest)
+            ):
+                raise ValueError(
+                    "Version two manifests require complete source-application evidence."
+                )
+        else:
+            raise ValueError("Unsupported patch manifest version.")
 
     @property
     def patch_digest(self) -> str:
@@ -122,20 +159,27 @@ class ReviewedPatchManifest:
 
     def canonical_json(self) -> str:
         """Stable serialized form binding every security-relevant manifest field."""
+        payload: dict[str, object] = {
+            "schema": f"repopilot.reviewed-patch-manifest.v{self.version}",
+            "run_id": self.run_id,
+            "operation_id": self.operation_id,
+            "repository_identity": self.repository_identity,
+            "staging_workspace_identity": self.staging_workspace_identity,
+            "entries": [_entry_dict(entry) for entry in self.entries],
+            "patch_digest": self.patch_digest,
+            "diff_digest": self.diff_digest,
+            "limits": list(self.limits),
+            "created_at": _as_utc(self.created_at).isoformat(),
+            "expires_at": _as_utc(self.expires_at).isoformat(),
+        }
+        if self.version == 2:
+            payload.update(
+                source_snapshot_digest=self.source_snapshot_digest,
+                candidate_revision=self.candidate_revision,
+                verification_evidence_digest=self.verification_evidence_digest,
+            )
         return json.dumps(
-            {
-                "schema": "repopilot.reviewed-patch-manifest.v1",
-                "run_id": self.run_id,
-                "operation_id": self.operation_id,
-                "repository_identity": self.repository_identity,
-                "staging_workspace_identity": self.staging_workspace_identity,
-                "entries": [_entry_dict(entry) for entry in self.entries],
-                "patch_digest": self.patch_digest,
-                "diff_digest": self.diff_digest,
-                "limits": list(self.limits),
-                "created_at": _as_utc(self.created_at).isoformat(),
-                "expires_at": _as_utc(self.expires_at).isoformat(),
-            },
+            payload,
             ensure_ascii=True,
             sort_keys=True,
             separators=(",", ":"),
@@ -199,7 +243,9 @@ class ApprovalLedger:
     """Instance-local receipt ledger; not crash-safe or cross-process replay protection."""
 
     def __init__(self) -> None:
-        self._receipts: dict[str, tuple[ApprovalReceipt, ReviewedPatchManifest, bool]] = {}
+        self._receipts: dict[
+            str, tuple[ApprovalReceipt, ReviewedPatchManifest, ApprovalConsumptionState | None]
+        ] = {}
         self._audit: list[ApprovalAuditRecord] = []
         self._lock = threading.RLock()
 
@@ -218,7 +264,7 @@ class ApprovalLedger:
             raise ValueError("Cannot issue an already expired approval.")
         receipt = ApprovalReceipt(str(uuid4()), manifest.digest, issued_at, manifest.expires_at)
         with self._lock:
-            self._receipts[receipt.receipt_id] = (receipt, manifest, False)
+            self._receipts[receipt.receipt_id] = (receipt, manifest, None)
             self._audit.append(
                 _audit(manifest, receipt, issued_at, ApprovalAuditStatus.APPROVED, None)
             )
@@ -281,11 +327,19 @@ class ApprovalLedger:
                     ApprovalConsumptionState.REJECTED,
                     ApprovalReasonCode.INVALID_RECEIPT,
                 )
-            if stored[2]:
+            if stored[2] is ApprovalConsumptionState.REVOKED:
+                return ApprovalValidationResult(
+                    False, ApprovalConsumptionState.REVOKED, ApprovalReasonCode.CANCELLED
+                )
+            if stored[2] is not None:
                 return ApprovalValidationResult(
                     False, ApprovalConsumptionState.REPLAYED, ApprovalReasonCode.REPLAYED
                 )
-            self._receipts[receipt.receipt_id] = (stored[0], stored[1], True)
+            self._receipts[receipt.receipt_id] = (
+                stored[0],
+                stored[1],
+                ApprovalConsumptionState.CONSUMED,
+            )
             if current >= receipt.expires_at:
                 reason = ApprovalReasonCode.EXPIRED
                 state = ApprovalConsumptionState.EXPIRED
@@ -313,6 +367,103 @@ class ApprovalLedger:
             )
             return ApprovalValidationResult(reason is None, state, reason)
 
+    def revoke(self, receipt: ApprovalReceipt, now: datetime) -> bool:
+        """Idempotently revoke one outstanding exact receipt in this process."""
+        if not isinstance(receipt, ApprovalReceipt):
+            return False
+        current = _as_utc(now)
+        with self._lock:
+            stored = self._receipts.get(receipt.receipt_id)
+            if stored is None or stored[0] is not receipt:
+                return False
+            if stored[2] is ApprovalConsumptionState.REVOKED:
+                return True
+            if stored[2] is not None:
+                return False
+            if current >= receipt.expires_at:
+                self._receipts[receipt.receipt_id] = (
+                    stored[0],
+                    stored[1],
+                    ApprovalConsumptionState.EXPIRED,
+                )
+                self._audit.append(
+                    _audit(
+                        stored[1],
+                        receipt,
+                        current,
+                        ApprovalAuditStatus.REJECTED,
+                        ApprovalReasonCode.EXPIRED,
+                    )
+                )
+                return False
+            self._receipts[receipt.receipt_id] = (
+                stored[0],
+                stored[1],
+                ApprovalConsumptionState.REVOKED,
+            )
+            self._audit.append(
+                _audit(
+                    stored[1],
+                    receipt,
+                    current,
+                    ApprovalAuditStatus.REVOKED,
+                    ApprovalReasonCode.CANCELLED,
+                )
+            )
+            return True
+
+    def revoke_outstanding(
+        self,
+        run_id: str,
+        now: datetime,
+        *,
+        operation_id: str | None = None,
+    ) -> int:
+        """Revoke all outstanding receipts matching a run and optional operation."""
+        current = _as_utc(now)
+        revoked = 0
+        with self._lock:
+            for receipt_id, stored in tuple(self._receipts.items()):
+                receipt, manifest, state = stored
+                if (
+                    state is not None
+                    or manifest.run_id != run_id
+                    or (operation_id is not None and manifest.operation_id != operation_id)
+                ):
+                    continue
+                if current >= receipt.expires_at:
+                    self._receipts[receipt_id] = (
+                        receipt,
+                        manifest,
+                        ApprovalConsumptionState.EXPIRED,
+                    )
+                    self._audit.append(
+                        _audit(
+                            manifest,
+                            receipt,
+                            current,
+                            ApprovalAuditStatus.REJECTED,
+                            ApprovalReasonCode.EXPIRED,
+                        )
+                    )
+                    continue
+                self._receipts[receipt_id] = (
+                    receipt,
+                    manifest,
+                    ApprovalConsumptionState.REVOKED,
+                )
+                self._audit.append(
+                    _audit(
+                        manifest,
+                        receipt,
+                        current,
+                        ApprovalAuditStatus.REVOKED,
+                        ApprovalReasonCode.CANCELLED,
+                    )
+                )
+                revoked += 1
+        return revoked
+
 
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 
@@ -321,6 +472,19 @@ def _valid_label(value: object) -> bool:
     return (
         isinstance(value, str)
         and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", value) is not None
+    )
+
+
+def _valid_digest(value: str | None) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
+
+
+def _valid_source_application_path(value: str) -> bool:
+    return (
+        value.startswith("src/")
+        and value.endswith(".py")
+        and len(value.split("/")) == 2
+        and all(part not in {"", ".", ".."} for part in value.split("/"))
     )
 
 

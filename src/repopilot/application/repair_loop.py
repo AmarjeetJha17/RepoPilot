@@ -299,6 +299,7 @@ class VerificationFeedbackProjection(_FeedbackContract):
 @dataclass(frozen=True, slots=True)
 class RepairCheckRecord:
     command: VerificationCommand
+    relative_paths: tuple[str, ...]
     candidate_sha256: str
     status: ExecutionStatus
     exit_code: int | None
@@ -862,6 +863,8 @@ class RepairLoopOrchestrator:
                 return result()
             final_state = RepairState.VERIFYING
             event(final_state, repair_count, "fixed_verification")
+            if isinstance(self._sandbox, SandboxRunner):
+                self._sandbox.begin_verification_sequence()
             results: list[ExecutionResult] = []
             for command, paths in (
                 (VerificationCommand.PYTHON_SYNTAX, (authorized_path,)),
@@ -939,6 +942,9 @@ class RepairLoopOrchestrator:
             check_records = tuple(
                 RepairCheckRecord(
                     item.command,
+                    (authorized_path,)
+                    if item.command is VerificationCommand.PYTHON_SYNTAX
+                    else limits.test_paths,
                     current_hash,
                     item.status,
                     item.exit_code,

@@ -145,6 +145,28 @@ mutation is unsupported. There is no CLI, agent-loop, or model-callable live-wri
 path. The receipt ledger and audit metadata do not survive process exit and do not
 provide cross-process replay prevention.
 
+Phase 5.9.0 adds ephemeral Linux source identity snapshots tied to the workspace's initial source
+inode/parent metadata and content baseline, a canonical candidate-bound projection of complete
+verification evidence, version-two approval-manifest bindings, process-local receipt revocation,
+and a separate source-application report contract. Phase 5.9.1 adds an application-internal
+low-level writer for one exact existing `src/*.py` file when given a sealed trusted intent. It uses
+descriptor-relative operations, a private temporary file, final revalidation, rename reconciliation,
+fsync, readback, and bounded physical-outcome reporting. The writer does not issue consent or
+verification evidence and is not wired into the CLI, provider, model tools, approval workflow,
+Docker, Git, or SQLite; production source application remains disabled. Source snapshots are not
+stored in SQLite. Synthetic writer/evidence tests use disposable repositories and do not establish
+real Docker acceptance, same-user race freedom, or absolute crash durability. Post-rename uncertain
+outcomes are reported without automatic rollback.
+
+Phase 5.9.3 tightens report consistency and lifecycle handling. Reports separately state whether the
+writer was invoked, whether replacement was attempted, whether the replacement was observed, and
+whether readback, sync, cleanup, and descriptor closure completed. If a syscall may have changed the
+file before raising, the outcome remains unknown unless trusted identity and readback evidence resolve
+it. Cancellation or a failed receipt revocation prevents further use of the approval through the
+application service. Filesystem cleanup failures are reported as uncertain, without retry or rollback.
+These controls remain process-local and do not make filesystem operations
+race-free or guarantee rollback.
+
 Repository-intelligence defaults cap discovery at 20,000 entries, 2,000 files,
 and depth 20; each input file at 1 MB; returned text at 64 KB and 400 lines;
 search at 500 files, 4 MB, and 500 matches; Python indexing at 500 files, 8 MB,
@@ -379,3 +401,21 @@ uses exit code 4 and leaves the workflow status intact. Recording retains select
 until explicit out-of-band deletion; no deletion or export command exists. History/show display only
 the approved stored record fields and never resume a workflow or recover consent. See
 [DATABASE.md](DATABASE.md) for schema and filesystem limitations.
+
+### Phase 5.9.2 verified source application boundary
+
+Phase 5.9.2 adds an application-only path that can connect a current staged single-file Python
+candidate, fresh complete verification, exact human consent and one-use manifest-v2 approval to the
+Linux source writer. Production CLI source application remains unavailable; no apply command, model
+tool, provider path, or history replay can invoke it. Synthetic contract tests use temporary
+repositories and do not demonstrate independently executed rootless Docker verification or live-model
+repair success. Same-user filesystem races and filesystem durability limits remain; application is
+not rolled back automatically after an uncertain mutation.
+
+Reports distinguish approval, verification, writer invocation, replacement-attempt and observation,
+source integrity, and durability. Unexpected operational errors become bounded reason codes; raw
+exception text is not included. Missing readback evidence remains unknown; cleanup and sync uncertainty
+remain explicit separate facts. Terminal approval
+closure rejects new requests and revokes unused receipts; concurrent requests for one operation ID
+cannot issue multiple receipts. This is an in-process lifecycle guarantee, not persistent or
+cross-process revocation.

@@ -78,6 +78,27 @@ staging, complete preview requirements, and prove source files remain unchanged.
 live source application; real mutation, crash recovery, and cross-process replay protection remain
 unsupported and require a separate reviewed milestone.
 
+### Phase 5.9 source identity, evidence, approval, and writer tests
+
+Source identity tests use temporary Linux repositories and the real descriptor-relative snapshot
+code to cover unchanged inputs, same-content inode replacement, parent/root replacement, traversal,
+symlink/hard-link, unsafe mode/owner, extended metadata, special files, size limits, and mount
+rejection. Verification-evidence contract tests use synthetic in-process fixtures and patched
+`DockerCliBackend` methods; they make no Docker calls and are not rootless acceptance. They verify
+that injected backends, missing runner execution records, stale candidates/revisions, incomplete
+checks, foreign workspaces, image mismatch, and cleanup/source-integrity failures cannot issue the
+projection. Approval tests cover versioned manifest binding and cancellation/terminal receipt
+revocation. Report tests enforce distinct application, verification, mutation, integrity, and
+durability states. Phase 5.9.1 writer tests use only disposable synthetic repositories and injected
+filesystem operations. They cover descriptor-relative source and parent binding, safe metadata,
+exclusive temporary creation, EINTR and short writes, cancellation, fsync/rename/readback/close
+failures, rename reconciliation, identity-checked cleanup, and confinement to one source path.
+Successful synthetic writer tests mutate only their temporary source fixture, never the RepoPilot
+checkout or a user repository. These tests are not evidence of absolute crash durability or race
+freedom against another process running as the same user. No provider, Docker, Git, SQLite, CLI
+apply command, or approval issuance is exercised. SQLite schema and persisted records are
+unchanged.
+
 Phase 4.7 multi-step orchestration tests use scripted offline providers and manager-owned synthetic
 workspaces. Unit tests cover correlated ordered feedback, invalid/duplicate proposals, denial and
 approval termination, provider continuation capability, request/tool/deadline/time limits,
@@ -422,3 +443,21 @@ no-color console. A `KeyboardInterrupt` injected before grant consumption must i
 run grant and leave the source unchanged. These checks supplement the provider, sandbox, repair,
 cleanup, and source-integrity cancellation tests above; synchronous filesystem operations and cleanup
 remain cooperative rather than hard real-time interruptible.
+
+### Phase 5.9.2 verified application tests
+
+The application-only workflow tests use synthetic temporary source repositories and a test-injected
+verification backend. They cover trusted-evidence binding, rootless context and approved image checks,
+manifest-v2 consent, cancellation/deadline/replay handling, source and candidate revalidation, writer
+readback/durability outcomes, redaction, and absence of CLI/tool/provider/history reachability. The
+injected verification fixture is not a real Docker run and does not establish rootless Docker
+acceptance or live-model repair success. No test writes a real user's repository, contacts a provider,
+or invokes Docker as part of the new application service. Production CLI source application remains
+unavailable. Existing rootless acceptance is a separate opt-in verification activity.
+
+Phase 5.9.3 adds deterministic fault injection for rename exceptions before and after their side effect,
+readback exceptions, descriptor-close failures, receipt issue/consume/revoke errors, cancellation during
+preview and consent, and concurrent duplicate operation IDs. Assertions distinguish an attempted
+replacement from an observed one and require unknown outcomes when pinned readback cannot establish
+the final file. These tests use disposable repositories and do not establish crash, power-loss, or
+cross-process filesystem guarantees.

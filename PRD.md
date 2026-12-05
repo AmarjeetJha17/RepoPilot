@@ -79,6 +79,17 @@ Consequently US-07 and FR-08 remain incomplete; Phase 5.8 is not complete.
 
 **FR-10 — Provider abstraction.** One initial provider adapter with a mock provider for offline tests; second provider supported by interface without rewriting runtime.
 
+### Phase 5.9.0 implementation status
+
+Phase 5.9.0 adds read-only, ephemeral source identity snapshots, a candidate-bound projection of
+complete real verification evidence, explicit process-local approval receipt revocation, and a
+separate source-application report contract. These are foundations for a future controlled apply;
+they do not implement source mutation, a user-facing apply command, general provider execution, or
+SQLite persistence of approvals or application outcomes. Source application remains disabled.
+Verification projection fixtures in unit tests are synthetic contract tests, not rootless Docker
+acceptance or hidden benchmark results. The snapshot and manifest binding do not eliminate hostile
+same-user filesystem races or provide crash durability.
+
 ## 5. Non-functional requirements
 - **Safety:** explicit allowlist, default deny for risky actions, protected path rules, non-root/no-network sandbox for default tests, resource limits, no Docker socket mount.
 - **Performance:** repository discovery and text search operate incrementally; token-aware context, output size caps and cancellation.
@@ -125,3 +136,25 @@ Commands are *planned interface contracts*, not claims that they already exist.
 
 ## 10. Related documents
 Read [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [TESTING.md](TESTING.md), and [AGENTS.md](AGENTS.md).
+
+## 11. Phase 5.9.2 implementation boundary
+
+Phase 5.9.2 implements only an application-layer composition path for one staged Python source file.
+It requires complete current evidence from the trusted rootless Docker verifier, explicit exact human
+approval, and consumption of the existing one-use v2 receipt before invoking the controlled Linux
+writer. Production CLI source application remains unavailable. This phase adds no provider execution,
+history-based authority, source-apply command, multi-file write, automatic Git operation, or persistent
+receipt. Synthetic contract tests are not real Docker acceptance and do not demonstrate live-model
+repair success; filesystem races and durability remain limited as documented in SECURITY.md.
+
+### Phase 5.9.3 reporting and lifecycle hardening
+
+Phase 5.9.3 preserves the application-only boundary while making mutation and approval outcomes
+explicit. The report separates verification, consent, receipt consumption, writer invocation,
+replacement attempt/observation, source integrity, durability, cancellation, and cleanup. Contradictory
+states are rejected, unexpected errors are reduced to stable bounded reason codes, and uncertain
+filesystem effects cannot be represented as successful application. Same-operation approval requests
+are serialized within a service instance, and terminal cancellation/close blocks further receipt use.
+This phase adds no CLI command, provider execution, persistent approval, SQLite schema, Git mutation, or
+multi-file source-write scope. It does not guarantee rollback, eliminate same-user races, or establish
+absolute filesystem durability.
