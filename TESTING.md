@@ -116,6 +116,35 @@ security evidence. See [the protocol and limitations](docs/patch-proposals.md).
 - Coverage target: >=85% line coverage for core logic; >=95% line coverage of policy and path-validation modules. Coverage alone is not proof of security.
 - Keep benchmark gold patches and hidden test outputs out of tool-visible workspace.
 
+### Phase 5.8.1–5.8.5 run-history contracts, SQLite storage, recording, and read-only lookup
+
+Unit and contract tests use synthetic `WorkflowReport` instances and injected in-memory repository
+implementations. They verify explicit projection fields, report revalidation, stable reason/status
+validation, null/unknown semantics, strict timestamp/path/metadata bounds, immutable records,
+insert-once duplicate behavior, deterministic newest-first ordering, bounded listing, and safe
+storage outcomes. Privacy tests prove task digests, diffs, grants, raw verifier data, credentials,
+provider transcripts, and backend exception text are not accepted by the projection/result
+contracts. Separate test-owned temporary databases cover initial Alembic migration, current-schema
+reopen, insert/get/list, duplicate rejection across independent sessions, transaction rollback,
+simulated disk-full failures, interrupted migration cleanup, future/unknown revisions, altered
+schemas, malformed rows including non-Boolean integer values, corruption, read-only filesystem
+snapshots, permissions changed before open, symlinks, unsafe ownership, unsupported filesystems,
+bounded busy waits, locked readers, and concurrent independent writers. A focused injected `EROFS`
+case exercises the write-failure classification; it does not mount or modify a real read-only
+filesystem. Filesystem-policy tests that inject a filesystem type are distinguished from the Linux
+mount-detection implementation; tests never initialize the default user database or contact
+providers/Docker.
+The installed-wheel check confirms migration resources are packaged and can initialize a temporary
+database outside the source tree. CLI tests prove default preflight does not construct recording,
+explicit opt-in inserts one row, storage failures preserve workflow status and use the persistence
+exit code 4, JSON/Rich output keeps recording separate from workflow outcome, and interrupted or
+invalid preflight does not start recording. Read-only history/show tests cover missing versus empty
+storage, bounded newest-first listings and UUID lookup, malformed input before open, typed storage
+failures, no migration calls, no sidecars or filesystem mutations, safe handling of malformed rows,
+and forbidden provider/Docker/network access. Tests use synthetic records and temporary databases;
+they never open the default user database. These tests do not simulate power loss or hostile
+same-user races.
+
 ## 5. Acceptance testing for requirements
 | Requirement | Representative check |
 |---|---|

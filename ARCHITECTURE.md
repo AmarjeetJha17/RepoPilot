@@ -41,6 +41,8 @@
 flowchart TD
   U[User] --> CLI[Typer CLI / Rich Renderer]
   CLI --> APP[Application Service]
+  CLI --> HISTORY[Read-only History Service]
+  HISTORY --> DATA[(SQLite Repository)]
   APP --> RUN[Agent Orchestrator]
   RUN --> CTX[Repository Context Service]
   RUN --> LLM[ModelProvider Adapter]
@@ -48,11 +50,11 @@ flowchart TD
   POLICY --> TOOLS[Typed Tool Registry]
   TOOLS --> FS[Staged File + Git Tools]
   TOOLS --> SB[Restricted Docker Runner]
-  RUN --> DATA[(SQLite Repository)]
+  APP -. explicit opt-in finalized-run recording .-> DATA
   RUN --> OBS[Structured Logs / Tracing]
   APP --> EVAL[Evaluation Service]
   EVAL --> RUN
-  EVAL --> DATA
+  EVAL -. future explicit finalized-run recording .-> DATA
 ```
 
 ## 4. Logical modules and responsibilities
@@ -84,7 +86,9 @@ flowchart TD
   and freshly authorized before writes; individual replacements use same-directory atomic rename,
   while multi-file proposals are preflighted together but are not transactionally atomic. No source
   repository files are changed and no code is executed. Container lifecycle remains future work.
-- `persistence`: transaction repositories and schema migrations.
+- `persistence`: immutable finalized-run projections and bounded repository outcomes, plus the
+  Phase 5.8.2 Linux SQLite backend and packaged Alembic migration. Phase 5.8.3/5.8.4 provide
+  explicit recording and read-only report lookup; broad agent-trace persistence remains future work.
 - `evaluation`: strict benchmark manifests, task-visible projections,
   manager-captured candidate snapshots, separate private-oracle scoring,
   bounded evaluation modes, reproducibility metadata, and denominator-aware
@@ -376,14 +380,17 @@ token/cost enforcement requires a future trusted estimate and provider-side limi
 and output caps apply only when sandbox execution is implemented.
 
 Orchestration events remain in memory, contain metadata only, and are bounded by event-count and
-encoded-byte limits. A result reports how many events were dropped. No persistence or external
-telemetry is performed by the current loop.
+encoded-byte limits. A result reports how many events were dropped. The loop does not persist event
+traces or send external telemetry. The separate `run --record` application service may persist the
+final allowlist projection when explicitly requested.
 
-## 11. Data flow and privacy
+## 11. Data flow and privacy (target architecture)
 - Input: user task + selected repository paths → filtered snippets → external model (unless locally hosted).
 - Model output: typed proposal → policy validation → staged files or sandbox tool.
-- Output: report + diff + redacted traces, stored locally.
-- DB stores metadata and redacted excerpt fields, not the full workspace snapshot.
+- Output: report + diff + redacted traces. The CLI can persist a minimized finalized-run projection
+  only when `run --record` is explicitly requested.
+- The current DB stores only that allowlist projection, not task/source content or the full workspace
+  snapshot. Broader run history, traces, and artifact persistence remain future work.
 - Logs omit raw file contents by default.
 
 ## 12. Architecture decisions
@@ -521,3 +528,28 @@ is never verification. Incomplete or stale evidence is normalized to an unverifi
 Synchronous filesystem operations, signal scheduling, and best-effort workspace/container cleanup
 are cooperative and may overrun cancellation or deadline observation; the workflow does not claim
 hard real-time interruption.
+
+### Phase 5.8.1–5.8.5 run-history boundary
+
+The persistence package provides `RunRecord`, `project_workflow_report`,
+`RunHistoryRepository`, and `RunHistoryResult`. Projection revalidates the immutable workflow report,
+checks finite stable reason codes, and copies fields one by one; it never serializes the whole report.
+The projection preserves workflow status, verification status, source-integrity state, provider
+selection, provider contact, and usage completeness as separate values. It excludes task digests,
+disclosure grants, consent details, diffs, source content, verifier output, exception text, and
+estimated cost evidence. The source path and model identifier are bounded and treated as sensitive
+metadata.
+
+The repository protocol describes insert-once, get-by-UUID, and deterministically ordered bounded
+listing. Phase 5.8.2 implements it with SQLAlchemy 2 and packaged Alembic revision
+`0001_run_history`, containing only the finalized `runs` table and migration metadata. Linux storage
+is restricted to owned mode-0700 directories on supported local filesystems and an owned mode-0600
+database file; descriptor-bound no-follow opens reject symlinks and path substitutions. Write
+initialization is explicit, while read-only open does not create or migrate. Failed first-time
+initialization attempts identity-checked cleanup of only resources created by that attempt; cleanup
+uncertainty fails closed. Stored Boolean columns are revalidated as exact 0/1 values. The database
+uses rollback-journal mode and bounded SQLite lock waits. Storage outcomes remain separate from workflow
+outcomes. The `run --record` option explicitly opts into final-report storage; default preflight does
+not construct the recording service. `history` and `show` open only an existing database through
+the repository's read-only path and return allowlisted record fields; missing storage is never
+initialized or migrated. See [DATABASE.md](DATABASE.md) for the full schema and limits.

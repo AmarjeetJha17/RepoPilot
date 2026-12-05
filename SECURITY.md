@@ -608,3 +608,46 @@ spend-estimate, and monotonic time budgets are cumulative; provider-reported usa
 continuation where configured and is not an absolute billing limit. Cancellation prevents later
 operations and cleanup is attempted, but scheduling and cleanup may overrun the cooperative
 deadline. The production CLI remains unable to execute provider requests.
+
+### Phase 5.8.1–5.8.5 run-history privacy boundary
+
+The persistence module contains the immutable contracts, safe projection, and a SQLite repository
+for the single finalized `WorkflowReport` allowlist documented in [DATABASE.md](DATABASE.md). The
+repository is reached only through explicit `run --record` application service or a trusted
+read-only caller. The service explicitly chooses write initialization or read-only open. The
+projection revalidates the report, rejects unknown reason codes, validates the eligible relative source path and bounded model
+identifier, and never accepts arbitrary dictionaries or disclosure grants. Source paths and model
+identifiers remain potentially identifying metadata.
+
+Task text and digest, source content, prompts, patch diffs, raw verifier output, provider
+transcripts, credentials, authorization/disclosure grants, private oracle data, and exception text
+are excluded. Provider selection is not provider contact. Unknown token totals remain null, unknown
+source integrity remains null, and cost remains null. Storage result codes are stable and do not
+include SQL, bound values, backend exception strings, or absolute storage paths. The SQLite
+repository gives database access only to its persistence-layer implementation. Read-only open does
+not create directories, modify schema, migrate, or change journal mode. Duplicate run IDs are never
+overwritten; recording failure remains separate from workflow outcome. Linux storage is restricted
+to supported local filesystems and descriptor-relative no-follow opens, with mode 0700 directories
+and mode 0600 database files. Initialization rechecks ownership, modes, and descriptor/name identity
+after opening; each repository operation revalidates those bindings. These checks narrow permission
+and substitution windows but do not eliminate same-user races between check and use. Rollback-journal
+mode avoids WAL/SHM operation. If a first initialization fails, cleanup removes only the new file
+and directories whose descriptor-bound identities still match; uncertain replacements are retained
+and reported as storage unavailable. Migration failures use a stable `migration_failed` code without
+SQL or exception details. This does not protect against a malicious process running as the same Unix
+user, hostile filesystem/kernel behavior, or
+power loss beyond SQLite and filesystem sync guarantees. No retention or deletion mechanism exists.
+Recorded metadata remains on disk until an operator removes it through an out-of-band action; no
+CLI deletion feature is available in this phase.
+
+`history` and `show` use the application reader and `SQLiteRunHistoryRepository.open_read_only`.
+The data directory and database must already exist with supported filesystem, ownership, and mode;
+these commands never create directories or files, upgrade migrations, repair a database, switch
+journal mode, or alter permissions. SQLite is opened with `mode=ro` and `query_only`; the repository
+rejects sidecars, unsafe links, unknown schemas, corruption, and lock errors with bounded reason
+codes. `history` displays at most 100 validated `RunRecord` projections; `show` requires a canonical
+UUID and displays one record. Historical fields remain untrusted data: the repository revalidates
+each row through the immutable contract, validates stored Boolean integers as exactly 0 or 1, and
+Rich renders values as text rather than markup. These
+commands instantiate no provider, Docker backend, shell, Git mutation, or grant authority. A read
+may fail on a valid but locked database; failures are never converted to empty history.
